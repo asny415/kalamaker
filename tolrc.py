@@ -186,6 +186,245 @@ def generate_lrc(segments, output_path: str, title: str = "", artist: str = ""):
             f.write(f"[{mm:02d}:{ss:05.2f}]{seg.text}\n")
 
 
+def generate_lrc_from_sections(sections, output_path: str, title: str = "",
+                                artist: str = ""):
+    """Write character-level LRC from structured sections (post-refinement)."""
+    with open(output_path, "w", encoding="utf-8") as f:
+        f.write(f"[ti:{title or '歌曲名称'}]\n")
+        f.write(f"[ar:{artist or '歌手'}]\n\n")
+        for sec in sections:
+            for line in sec:
+                for ch, t in line:
+                    mm = int(t // 60)
+                    ss = t % 60
+                    f.write(f"[{mm:02d}:{ss:05.2f}]{ch}\n")
+
+
+def _align_section(model, audio_crop, sr, crop_start, sec_lines_raw, language):
+    """
+    Align one lyrics section on cropped audio.
+    Returns result_lines in structured format.
+    """
+    sec_chars = []
+    for li, line_str in enumerate(sec_lines_raw):
+        for ch in line_str:
+            sec_chars.append((ch, li))
+
+    clean_text = ''.join(ch for ch, _ in sec_chars
+                         if not _PUNCT_RE.match(ch))
+    if not clean_text:
+        return None
+
+    sec_results = model.align(
+        audio=(audio_crop, sr),
+        text=clean_text,
+        language=language,
+    )
+    sec_segments = sec_results[0]
+
+    result_lines = [[] for _ in sec_lines_raw]
+    char_idx = 0
+    seg_idx = 0
+
+    while char_idx < len(sec_chars):
+        ch, li = sec_chars[char_idx]
+
+        if _PUNCT_RE.match(ch):
+            t = result_lines[li][-1][1] if result_lines[li] else crop_start
+            result_lines[li].append((ch, t))
+            char_idx += 1
+            continue
+
+        if seg_idx >= len(sec_segments):
+            t = result_lines[li][-1][1] if result_lines[li] else crop_start
+            result_lines[li].append((ch, t))
+            char_idx += 1
+            continue
+
+        seg = sec_segments[seg_idx]
+        global_t = crop_start + seg.start_time
+
+        for _ in seg.text:
+            if char_idx < len(sec_chars):
+                ch2, li2 = sec_chars[char_idx]
+                result_lines[li2].append((ch2, global_t))
+                char_idx += 1
+
+        seg_idx += 1
+
+    return result_lines
+
+
+def _enforce_monotonic(sections):
+    """Ensure sections appear in time order."""
+    for si in range(1, len(sections)):
+        prev = sections[si - 1]
+        curr = sections[si]
+        if not prev or not curr or not prev[-1] or not curr[0]:
+            continue
+        prev_end = prev[-1][-1][1]
+        curr_start = curr[0][0][1]
+        if curr_start < prev_end:
+            gap = prev_end - curr_start + 0.5
+            print(f"  [refine] ⚠ 段落 {si + 1} 时序超前, 后移 {gap:.1f}s")
+            for line in curr:
+                for i in range(len(line)):
+                    line[i] = (line[i][0], line[i][1] + gap)
+
+
+def refine_by_sections(model, audio, sr, sections, flat_clean, flat_raw,
+                        offsets, language, verbose=False):
+    """
+    Two-pass alignment using rough-alignment gap detection.
+
+    Pass 1: full-text alignment → rough per-section boundaries.
+            Gaps between adjacent sections in the rough output reveal
+            where the real section boundaries are — even though absolute
+            timestamps may drift, the relative gap is still detectable.
+
+    Pass 2: for each section, crop audio using the gap-proportioned
+            window and re-align independently.
+    """
+    total_dur = len(audio) / sr
+
+    # ── Pass 1: rough full-text alignment ──
+    print("  [refine] 第1遍: 全文粗对齐 …")
+    results = model.align(
+        audio=(audio, sr),
+        text=flat_clean,
+        language=language,
+    )
+    rough_segments = results[0]
+    rough = map_segments_to_sections(
+        rough_segments, offsets, flat_clean, flat_raw)
+
+    if verbose:
+        print(f"\n  ┌─ 粗对齐段落总览 ─────────────────────────────")
+        for si, sec in enumerate(rough):
+            if not sec:
+                print(f"  │ 段落{si+1}: (空)")
+                continue
+            t0 = sec[0][0][1] if sec and sec[0] else 0
+            t1 = sec[-1][-1][1] if sec and sec[-1] else 0
+            txt = ''.join(ch for line in sec for ch, _ in line)
+            n_chars = sum(len(line) for line in sec)
+            print(f"  │ 段落{si+1}: {t0:7.2f}s – {t1:7.2f}s  "
+                  f"({t1-t0:5.1f}s, {n_chars:3d}字)  "
+                  f"{txt[:30]}{'…' if len(txt) > 30 else ''}")
+        print(f"  └──────────────────────────────────────────\n")
+
+    # ── Compute inter-section gaps from rough alignment ──
+    gap_after = []
+    if verbose:
+        print(f"  ┌─ 段间间隔检测 ──────────────────────────────")
+    for si in range(len(sections)):
+        if si + 1 < len(rough) and rough[si] and rough[si][-1] \
+                and rough[si + 1] and rough[si + 1][0]:
+            g = rough[si + 1][0][0][1] - rough[si][-1][-1][1]
+            g = max(g, 0.0)
+            gap_after.append(g)
+            if verbose:
+                print(f"  │ 段{si+1}→段{si+2}: gap = {rough[si+1][0][0][1]:.2f}"
+                      f" - {rough[si][-1][-1][1]:.2f} = {g:.2f}s")
+        else:
+            gap_after.append(5.0)
+            if verbose:
+                print(f"  │ 段{si+1}: (末段/缺失, fallback 5.0s)")
+    if verbose:
+        print(f"  └──────────────────────────────────────────\n")
+
+    if any(g > 1.0 for g in gap_after):
+        big_gaps = [f"{g:.1f}s" for g in gap_after if g > 1.0]
+        print(f"  [refine] 检测到大间隔: {', '.join(big_gaps)}")
+
+    # ── Pass 2: per-section fine alignment ──
+    fine = []
+    for si, sec_lines_raw in enumerate(sections):
+        if si >= len(rough) or not rough[si] or not rough[si][0]:
+            fine.append([])
+            continue
+
+        sec = rough[si]
+        start_a = sec[0][0][1]          # rough first character
+        end_a = sec[-1][-1][1]          # rough last character
+
+        # Next section's rough start — upper bound for this window
+        if si + 1 < len(rough) and rough[si + 1] and rough[si + 1][0]:
+            next_a = rough[si + 1][0][0][1]
+        else:
+            next_a = total_dur
+
+        # Window: extend into the gap AFTER the section to absorb drift
+        # and trailing notes, but never reach the next section's rough start.
+        # Backward pad is minimal (0.5s) to avoid eating previous section's audio.
+        crop_start = max(0.0, start_a - 0.5)
+
+        if si < len(sections) - 1:
+            # Non-last: extend half the gap, min 2s, cap before next_a
+            crop_end = min(end_a + max(gap_after[si] * 0.5, 2.0),
+                           next_a - 0.5)
+        else:
+            crop_end = min(total_dur, end_a + 8.0)
+
+        if verbose:
+            print(f"  ┌─ 段落{si+1}/{len(sections)} 窗口计算 ─────"
+                  f"────────────────────")
+            print(f"  │ rough:  {start_a:.2f}s – {end_a:.2f}s  "
+                  f"({end_a - start_a:.1f}s)")
+            print(f"  │ next_a: {next_a:.2f}s  |  gap: {gap_after[si]:.2f}s")
+            print(f"  │ crop_start: max(0, {start_a:.2f}-0.5) = {crop_start:.2f}")
+            if si < len(sections) - 1:
+                print(f"  │ crop_end:   min({end_a:.2f}+max(gap×0.5,2), "
+                      f"{next_a:.2f}-0.5)")
+                print(f"  │           = min({end_a:.2f}+"
+                      f"{max(gap_after[si]*0.5, 2.0):.1f}, "
+                      f"{next_a - 0.5:.2f})")
+            else:
+                print(f"  │ crop_end:   min(total, {end_a:.2f}+8.0) = "
+                      f"{min(total_dur, end_a + 8.0):.2f}")
+            print(f"  │ crop_end = {crop_end:.2f}")
+            print(f"  │ 窗口时长: {crop_end - crop_start:.1f}s  "
+                  f"(rough时长: {end_a - start_a:.1f}s)")
+
+        start_s = int(crop_start * sr)
+        end_s = int(crop_end * sr)
+        audio_crop = audio[start_s:end_s]
+
+        result_lines = _align_section(
+            model, audio_crop, sr, crop_start,
+            sec_lines_raw, language)
+
+        if result_lines is None:
+            if verbose:
+                print(f"  │ ✗ 无有效文本，跳过")
+                print(f"  └──────────────────────────────────────"
+                      f"──────────\n")
+            fine.append([])
+            continue
+
+        if result_lines and result_lines[0]:
+            t0 = result_lines[0][0][1]
+            t1 = result_lines[-1][-1][1]
+            delta = t0 - start_a
+            txt = ''.join(ch for line in sections[si] for ch in line)
+            print(f"  [refine] 段落{si + 1}/{len(sections)}: "
+                  f"{t0:.1f}s – {t1:.1f}s "
+                  f"(gap={gap_after[si]:.1f}s"
+                  f"{f', 漂移Δ={delta:+.1f}s' if abs(delta) > 1.0 else ''})")
+            if verbose:
+                print(f"  │ refine: {t0:.2f}s – {t1:.2f}s  "
+                      f"({t1 - t0:.1f}s)"
+                      f"{f'  Δ首字={delta:+.1f}s' if abs(delta) > 0.3 else ''}")
+                print(f"  │ 歌词: {txt[:50]}{'…' if len(txt) > 50 else ''}")
+                print(f"  └──────────────────────────────────────"
+                      f"──────────\n")
+
+        fine.append(result_lines)
+
+    _enforce_monotonic(fine)
+    return fine
+
+
 def generate_json(sections, output_path: str, title: str = "", artist: str = ""):
     """
     Write structured JSON that make_karaoke.py can consume directly.
@@ -247,6 +486,12 @@ def main():
                     help="Device (cuda:0 or cpu)")
     ap.add_argument("--char-timestamps", action="store_true",
                     help="Return per-character timestamps instead of per-word")
+    ap.add_argument("--refine", action="store_true", default=True,
+                    help="Enable two-pass section refinement (default: on)")
+    ap.add_argument("--no-refine", action="store_false", dest="refine",
+                    help="Disable section refinement (single-pass only)")
+    ap.add_argument("--verbose", action="store_true",
+                    help="Show detailed alignment debug info")
     args = ap.parse_args()
 
     # ── Resolve lyrics ──
@@ -282,34 +527,55 @@ def main():
     audio, sr = read_audio(args.audio)
 
     # ── Run forced alignment ──
-    print(f"[tolrc] 对齐中 (语言: {args.language}, "
-          f"{'字级' if args.char_timestamps else '词级'}) …")
-    results = model.align(
-        audio=(audio, sr),
-        text=lyrics_for_aligner,
-        language=args.language,
-        #return_char_timestamps=args.char_timestamps,
-    )
+    use_refine = use_structure and args.refine and len(sections) > 1
 
-    segments = results[0]
-    print(f"[tolrc] 对齐完成，共 {len(segments)} 个片段")
-
-    # ── Generate outputs ──
+    # Compute JSON output path
     json_path = args.json_output
     if not json_path and use_structure:
         json_path = os.path.splitext(args.output)[0] + ".karaoke.json"
 
-    if use_structure:
-        print(f"[tolrc] 映射到歌词结构 …")
-        structured = map_segments_to_sections(segments, offsets,
-                                              lyrics_for_aligner, lyrics_raw)
+    if use_refine:
+        # ── Two-pass: rough full alignment + per-section refinement ──
+        print("[tolrc] 按段落分段精对齐 …")
+        structured = refine_by_sections(
+            model, audio, sr, sections,
+            lyrics_for_aligner, lyrics_raw, offsets, args.language,
+            verbose=args.verbose)
+
         generate_json(structured, json_path,
                       title=args.title, artist=args.artist)
         print(f"  ✓ JSON → {json_path}")
 
-    # Always generate simple LRC (backward compat)
-    generate_lrc(segments, args.output, title=args.title, artist=args.artist)
-    print(f"  ✓ LRC  → {args.output}")
+        generate_lrc_from_sections(structured, args.output,
+                                   title=args.title, artist=args.artist)
+        print(f"  ✓ LRC  → {args.output}")
+
+    else:
+        # ── Single-pass alignment ──
+        print(f"[tolrc] 对齐中 (语言: {args.language}, "
+              f"{'字级' if args.char_timestamps else '词级'}) …")
+        results = model.align(
+            audio=(audio, sr),
+            text=lyrics_for_aligner,
+            language=args.language,
+            #return_char_timestamps=args.char_timestamps,
+        )
+        segments = results[0]
+        print(f"[tolrc] 对齐完成，共 {len(segments)} 个片段")
+
+        if use_structure:
+            if args.refine and len(sections) <= 1:
+                print("[tolrc] (仅 1 个段落，无需 refine)")
+            print("[tolrc] 映射到歌词结构 …")
+            structured = map_segments_to_sections(
+                segments, offsets, lyrics_for_aligner, lyrics_raw)
+            generate_json(structured, json_path,
+                          title=args.title, artist=args.artist)
+            print(f"  ✓ JSON → {json_path}")
+
+        generate_lrc(segments, args.output,
+                     title=args.title, artist=args.artist)
+        print(f"  ✓ LRC  → {args.output}")
 
 
 if __name__ == "__main__":

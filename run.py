@@ -90,6 +90,8 @@ def main():
                     help="tolrc 按字对齐而非按词对齐")
     ap.add_argument("--keep-temp", action="store_true",
                     help="保留中间文件")
+    ap.add_argument("--verbose", action="store_true",
+                    help="tolrc 详细调试输出")
     args = ap.parse_args()
 
     # ── Validate inputs ──
@@ -180,6 +182,8 @@ def main():
                 tolrc_cmd.extend(["--artist", args.artist])
             if args.char_timestamps:
                 tolrc_cmd.append("--char-timestamps")
+            if args.verbose:
+                tolrc_cmd.append("--verbose")
 
             run_step(tolrc_cmd, "Step 2/3: tolrc 歌词对齐")
             print(f"  ✓ JSON → {json_path}")
