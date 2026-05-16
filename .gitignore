@@ -1,4 +1,6 @@
 *.mkv
 *.mp3
 *.lrc
+lyrics/
 separated/
+__pycache__/
