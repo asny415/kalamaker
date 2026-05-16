@@ -106,16 +106,21 @@ def main():
     # ── Compute paths ──
     input_path = Path(args.input).resolve()
     song_name = input_path.stem
-    base_dir = input_path.parent
+    base_dir = Path(__file__).resolve().parent   # script dir, not input dir
 
     demucs_out_dir = base_dir / "separated" / args.demucs_model / song_name
-    vocal_sep_path = demucs_out_dir / "vocals.mp3"    # separated vocal (for alignment)
-    accomp_path = demucs_out_dir / "no_vocals.mp3"    # accompaniment
+    vocal_sep_path = demucs_out_dir / "vocals.mp3"
+    accomp_path = demucs_out_dir / "no_vocals.mp3"
 
-    json_path = base_dir / f"{song_name}.karaoke.json"
-    lrc_path = base_dir / f"{song_name}.lrc"
-    output_path = args.output or (base_dir / f"{song_name}.mkv")
-    output_path = Path(output_path)
+    # Generated files go into organised subdirectories
+    lrc_dir = base_dir / "lrc"
+    mkv_dir = base_dir / "mkvs"
+    lrc_dir.mkdir(parents=True, exist_ok=True)
+    mkv_dir.mkdir(parents=True, exist_ok=True)
+
+    json_path = lrc_dir / f"{song_name}.karaoke.json"
+    lrc_path  = lrc_dir / f"{song_name}.lrc"
+    output_path = Path(args.output) if args.output else (mkv_dir / f"{song_name}.mkv")
 
     print("╔══════════════════════════════════════╗")
     print("║      Karaoke Video Pipeline          ║")
@@ -146,7 +151,9 @@ def main():
             else:
                 run_step(
                     ["demucs", "--two-stems=vocals", "--mp3",
-                     "-n", args.demucs_model, str(input_path)],
+                     "-n", args.demucs_model,
+                     "-o", str(base_dir / "separated"),
+                     str(input_path)],
                     "Step 1/3: demucs 分离人声/伴奏"
                 )
 
