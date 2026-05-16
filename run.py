@@ -1,36 +1,36 @@
 #!/usr/bin/env python3
 """
-Karaoke Video Pipeline — one command from MP3 + lyrics to final video.
+Karaoke Video Pipeline — one command from MP3 + lyrics file → dual-audio MKV.
 
 Steps:
   1. demucs: separate vocals / accompaniment from original MP3
-  2. tolrc:  forced alignment → LRC lyric file
-  3. make_karaoke: render final MKV karaoke video
+  2. tolrc:  forced alignment → LRC + structured JSON (respects lyrics structure)
+  3. make_karaoke: render MKV with dual audio tracks (伴唱 + 原唱)
+
+Audio tracks in output MKV:
+  - Track 1 (default): Accompaniment only (no_vocals.mp3 from demucs)
+  - Track 2:           Original full mix (the input MP3)
 
 Usage:
-    # Direct lyrics text
-    python3 run.py 思念观世音.mp3 --lyrics "我愿去阿弥陀的极乐世界..." \
-        --title "思念观世音" --artist "李志"
-
-    # From lyrics file
-    python3 run.py song.mp3 --lyrics-file lyrics.txt \
-        --title "My Song" --artist "Singer"
+    python3 run.py 思念观世音.mp3 --lyrics-file lyrics/midian.txt \
+        --title "米店" --artist "张玮玮"
 
     # Skip demucs if already separated
-    python3 run.py song.mp3 --lyrics "..." --skip-demucs
+    python3 run.py song.mp3 --lyrics-file lyrics/song.txt --skip-demucs
+
+    # Without lyrics (just demucs → video, using existing LRC/JSON)
+    python3 run.py song.mp3 --no-tolrc
 """
 
 import argparse
 import os
+import re
 import sys
 import subprocess
-import shutil
 from pathlib import Path
 
 
-# ── Configurable defaults ──
 DEMUCS_MODEL = "htdemucs_ft"
-DEMUCS_STEMS = 2
 FORCED_ALIGNER_MODEL = "/home/wwq/develope/jetson-containers/data/models/Qwen3-ForcedAligner-0.6B"
 
 
@@ -49,20 +49,19 @@ def run_step(cmd: list, desc: str, check: bool = True):
 
 def main():
     ap = argparse.ArgumentParser(
-        description="一键生成卡拉OK视频: MP3 + 歌词 → MKV",
+        description="一键生成卡拉OK视频: MP3 + 歌词 → 双音轨 MKV",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 示例:
-  python3 run.py 思念观世音.mp3 --lyrics-file lyrics.txt --title "思念观世音" --artist "李志"
-  python3 run.py song.mp3 --lyrics "歌词第一行\\n歌词第二行" --title "歌名" --artist "歌手"
-  python3 run.py song.mp3 --lyrics-file lyrics.txt --skip-demucs
+  python3 run.py 思念观世音.mp3 --lyrics-file lyrics/midian.txt \\
+      --title "米店" --artist "张玮玮"
+  python3 run.py song.mp3 --lyrics-file lyrics/song.txt --skip-demucs
+  python3 run.py song.mp3 --lyrics-file lyrics/song.txt --output my_karaoke.mkv
         """,
     )
     ap.add_argument("input", help="原始 MP3 文件路径")
-    ap.add_argument("--lyrics", default=None,
-                    help="歌词文本（直接在命令行提供，用 \\\\n 分行）")
     ap.add_argument("--lyrics-file", default=None,
-                    help="歌词文本文件路径")
+                    help="歌词文本文件路径（按行分句，空行分段）")
     ap.add_argument("--output", default=None,
                     help="输出视频路径（默认: <歌名>.mkv）")
     ap.add_argument("--title", default="",
@@ -78,21 +77,17 @@ def main():
     ap.add_argument("--device", default="cuda:0",
                     help="对齐模型设备 (默认: cuda:0, 无GPU用 cpu)")
     ap.add_argument("--skip-demucs", action="store_true",
-                    help="跳过 demucs 分离步骤（假设已有 separated/ 目录）")
+                    help="跳过 demucs 分离步骤")
+    ap.add_argument("--no-tolrc", action="store_true",
+                    help="跳过 tolrc 对齐步骤（使用已有的 LRC/JSON）")
     ap.add_argument("--font", default="Noto Sans CJK HK",
                     help="字幕字体")
-    ap.add_argument("--font-size", type=int, default=58,
+    ap.add_argument("--font-size", type=int, default=108,
                     help="字幕字号")
-    ap.add_argument("--vocal-gain", type=float, default=-6.0,
-                    help="导唱轨增益 dB (默认: -6)")
-    ap.add_argument("--line-gap", type=float, default=1.0,
-                    help="分行间隔秒数 (默认: 1.0)")
-    ap.add_argument("--section-gap", type=float, default=5.0,
-                    help="分段间隔秒数 (默认: 5.0)")
     ap.add_argument("--resolution", default="1920x1080",
                     help="视频分辨率 (默认: 1920x1080)")
     ap.add_argument("--char-timestamps", action="store_true",
-                    help="按字对齐而非按词对齐")
+                    help="tolrc 按字对齐而非按词对齐")
     ap.add_argument("--keep-temp", action="store_true",
                     help="保留中间文件")
     args = ap.parse_args()
@@ -102,37 +97,23 @@ def main():
         print(f"✗ 找不到文件: {args.input}")
         sys.exit(1)
 
-    if args.lyrics is not None:
-        lyrics_text = args.lyrics.replace("\\n", "\n")
-    elif args.lyrics_file:
-        if not os.path.exists(args.lyrics_file):
-            print(f"✗ 找不到歌词文件: {args.lyrics_file}")
-            sys.exit(1)
-        with open(args.lyrics_file, "r", encoding="utf-8") as f:
-            lyrics_text = f.read().strip()
-    else:
-        print("✗ 必须提供 --lyrics 或 --lyrics-file")
-        sys.exit(1)
-
-    if not lyrics_text:
-        print("✗ 歌词内容为空")
+    if not args.no_tolrc and not args.lyrics_file:
+        print("✗ 必须提供 --lyrics-file 或使用 --no-tolrc")
         sys.exit(1)
 
     # ── Compute paths ──
     input_path = Path(args.input).resolve()
-    song_name = input_path.stem   # filename without extension
+    song_name = input_path.stem
     base_dir = input_path.parent
 
     demucs_out_dir = base_dir / "separated" / args.demucs_model / song_name
-    vocal_path = demucs_out_dir / "vocals.mp3"
-    accomp_path = demucs_out_dir / "no_vocals.mp3"
+    vocal_sep_path = demucs_out_dir / "vocals.mp3"    # separated vocal (for alignment)
+    accomp_path = demucs_out_dir / "no_vocals.mp3"    # accompaniment
 
+    json_path = base_dir / f"{song_name}.karaoke.json"
     lrc_path = base_dir / f"{song_name}.lrc"
     output_path = args.output or (base_dir / f"{song_name}.mkv")
     output_path = Path(output_path)
-
-    # temp lyrics file (need file for tolrc to read)
-    tmp_lyrics = base_dir / f".tmp_{song_name}_lyrics.txt"
 
     print("╔══════════════════════════════════════╗")
     print("║      Karaoke Video Pipeline          ║")
@@ -140,28 +121,25 @@ def main():
     print(f"║  输入:  {input_path.name}")
     print(f"║  歌名:  {args.title or song_name}")
     print(f"║  歌手:  {args.artist or '(未指定)'}")
-    print(f"║  歌词:  {len(lyrics_text)} 字符")
+    if args.lyrics_file:
+        print(f"║  歌词:  {args.lyrics_file}")
     print(f"║  输出:  {output_path}")
     print("╚══════════════════════════════════════╝")
 
-    # ── Save temp lyrics file ──
-    with open(tmp_lyrics, "w", encoding="utf-8") as f:
-        f.write(lyrics_text)
-
     try:
         # ═══════════════════════════════════════════
-        # Step 1: demucs — separate vocals/accomp
+        # Step 1: demucs
         # ═══════════════════════════════════════════
         if args.skip_demucs:
-            if vocal_path.exists() and accomp_path.exists():
+            if vocal_sep_path.exists() and accomp_path.exists():
                 print(f"\n[1/3] ⏭  跳过 demucs (已找到分离文件)")
             else:
-                print(f"\n✗ --skip-demucs 但找不到分离文件:")
-                print(f"   {vocal_path}")
+                print(f"\n✗ --skip-demucs 但找不到:")
+                print(f"   {vocal_sep_path}")
                 print(f"   {accomp_path}")
                 sys.exit(1)
         else:
-            if vocal_path.exists() and accomp_path.exists():
+            if vocal_sep_path.exists() and accomp_path.exists():
                 print(f"\n[1/3] ⏭  已存在分离文件，跳过 demucs")
             else:
                 run_step(
@@ -170,54 +148,67 @@ def main():
                     "Step 1/3: demucs 分离人声/伴奏"
                 )
 
-            if not vocal_path.exists() or not accomp_path.exists():
+            if not vocal_sep_path.exists() or not accomp_path.exists():
                 print(f"\n✗ demucs 输出文件缺失")
-                print(f"   期望: {vocal_path}")
+                print(f"   期望: {vocal_sep_path}")
                 print(f"   期望: {accomp_path}")
                 sys.exit(1)
-            print(f"  ✓ vocals → {vocal_path}")
+            print(f"  ✓ vocals → {vocal_sep_path}")
             print(f"  ✓ accomp → {accomp_path}")
 
         # ═══════════════════════════════════════════
-        # Step 2: tolrc — forced alignment → LRC
+        # Step 2: tolrc — forced alignment → LRC + JSON
         # ═══════════════════════════════════════════
-        tolrc_cmd = [
-            sys.executable, str(base_dir / "tolrc.py"),
-            "--audio", str(vocal_path),
-            "--lyrics-file", str(tmp_lyrics),
-            "--output", str(lrc_path),
-            "--language", args.language,
-            "--model", args.aligner_model,
-            "--device", args.device,
-        ]
-        if args.title:
-            tolrc_cmd.extend(["--title", args.title])
-        if args.artist:
-            tolrc_cmd.extend(["--artist", args.artist])
-        if args.char_timestamps:
-            tolrc_cmd.append("--char-timestamps")
+        if args.no_tolrc:
+            print(f"\n[2/3] ⏭  跳过 tolrc")
+            if not json_path.exists() and not lrc_path.exists():
+                print(f"  ⚠ 警告: 找不到 {lrc_path} 或 {json_path}，make_karaoke 可能会失败")
+        else:
+            tolrc_cmd = [
+                sys.executable, str(base_dir / "tolrc.py"),
+                "--audio", str(vocal_sep_path),
+                "--lyrics-file", args.lyrics_file,
+                "--output", str(lrc_path),
+                "--json-output", str(json_path),
+                "--language", args.language,
+                "--model", args.aligner_model,
+                "--device", args.device,
+            ]
+            if args.title:
+                tolrc_cmd.extend(["--title", args.title])
+            if args.artist:
+                tolrc_cmd.extend(["--artist", args.artist])
+            if args.char_timestamps:
+                tolrc_cmd.append("--char-timestamps")
 
-        run_step(tolrc_cmd, "Step 2/3: tolrc 生成 LRC 歌词")
-        print(f"  ✓ LRC → {lrc_path}")
+            run_step(tolrc_cmd, "Step 2/3: tolrc 歌词对齐")
+            print(f"  ✓ JSON → {json_path}")
+            print(f"  ✓ LRC  → {lrc_path}")
 
         # ═══════════════════════════════════════════
         # Step 3: make_karaoke — render video
         # ═══════════════════════════════════════════
         karaoke_cmd = [
             sys.executable, str(base_dir / "make_karaoke.py"),
-            "--lrc", str(lrc_path),
-            "--vocal", str(input_path),       # 原曲作为导唱轨
-            "--accomp", str(accomp_path),     # 分离的伴奏
+            "--accomp", str(accomp_path),
+            "--vocal", str(input_path),
             "--output", str(output_path),
             "--title", args.title or song_name,
             "--artist", args.artist or "未知",
             "--font", args.font,
             "--font-size", str(args.font_size),
-            "--vocal-gain", str(args.vocal_gain),
-            "--line-gap", str(args.line_gap),
-            "--section-gap", str(args.section_gap),
             "--resolution", args.resolution,
         ]
+
+        # Prefer JSON (structured) if exists, fallback to LRC
+        if json_path.exists():
+            karaoke_cmd.extend(["--json", str(json_path)])
+        elif lrc_path.exists():
+            karaoke_cmd.extend(["--lrc", str(lrc_path)])
+        else:
+            print("✗ 未找到 LRC/JSON 文件，无法渲染视频")
+            sys.exit(1)
+
         if args.keep_temp:
             karaoke_cmd.append("--keep-temp")
 
@@ -226,6 +217,8 @@ def main():
         # ── Done ──
         print(f"\n{'═' * 50}")
         print(f"  ✓ 完成! 输出文件: {output_path}")
+        print(f"    音轨 1 (默认): 伴唱")
+        print(f"    音轨 2:         原唱")
         if output_path.exists():
             sz = output_path.stat().st_size / (1024 * 1024)
             print(f"    大小: {sz:.1f} MB")
@@ -234,10 +227,6 @@ def main():
     except KeyboardInterrupt:
         print("\n\n⚠ 用户中断")
         sys.exit(130)
-    finally:
-        # Cleanup temp lyrics
-        if tmp_lyrics.exists():
-            tmp_lyrics.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

@@ -2,49 +2,38 @@
 """
 Karaoke Video Generator — Classic KTV Style
 
-Generates a classic two-line karaoke MKV from LRC lyrics + vocal/accomp MP3s.
+Generates a classic two-line karaoke MKV from structured JSON (or LRC).
 
-Visual behaviour:
-  ┌─────────────────────────────────────────────┐
-  │  思念观世音 — 李志        (title, top)       │
-  │                                              │
-  │  ● ● ● ●                 (countdown dots)   │
-  │  我愿去             [next preview →]  阿弥陀 │
-  │                                              │
-  │  Lines alternate left/right so the current   │
-  │  singing line never jumps across the screen. │
-  │                                              │
-  │  Sentences form paragraphs; the display only │
-  │  clears between paragraphs (long gaps).      │
-  │  Within a paragraph the two-line preview     │
-  │  is continuous — no flashing, no countdown.  │
-  └─────────────────────────────────────────────┘
+Two usage modes:
+  1. --json mode (recommended): pre-grouped structure from tolrc.py — no auto-grouping
+  2. --lrc  mode (legacy):     raw LRC + auto-grouping by time gaps
 
-Features:
-  - Alternating left/right position per line – no flickering
-  - Paragraph / sentence distinction (section_gap)
-  - Countdown dots with \\kf gradient only between paragraphs
-  - Continuous two-line preview within paragraphs
-  - Mixed audio (accompaniment + guide vocal)
+Dual audio support:
+  --accomp <accompaniment.mp3>   → Track 1 (default): 伴唱
+  --vocal  <original.mp3>        → Track 2 (optional): 原唱
 
 Usage:
-    python3 make_karaoke.py
-    python3 make_karaoke.py --section-gap 4.5 --line-gap 1.0
+    # New structured mode (preferred)
+    python3 make_karaoke.py --json song.karaoke.json \
+        --accomp no_vocals.mp3 --vocal song.mp3 --output song.mkv
+
+    # Legacy auto-grouping mode
+    python3 make_karaoke.py --lrc karaoke.lrc \
+        --accomp no_vocals.mp3 --output song.mkv
 """
 
+import json
+import os
 import re
 import subprocess
 import sys
-import os
 import argparse
 import tempfile
 import shutil
-from pathlib import Path
-from pydub import AudioSegment
 
 
 # ═══════════════════════════════════════════════════════════
-#  LRC Parsing
+#  LRC Parsing (legacy mode)
 # ═══════════════════════════════════════════════════════════
 
 def parse_lrc(lrc_path: str) -> list:
@@ -91,12 +80,7 @@ def group_into_lines(entries: list, gap: float = 1.0) -> list:
 
 
 def group_into_sections(lines: list, section_gap: float = 5.0) -> list:
-    """
-    Group lines into paragraphs/sections.
-    A gap between the end of one line and the start of the next that
-    exceeds *section_gap* is considered a paragraph boundary.
-    Returns [[line, line, ...], [line, ...], ...].
-    """
+    """Group lines into sections.  Gap > *section_gap* → new section."""
     if not lines:
         return []
     sections, cur = [], [lines[0]]
@@ -111,6 +95,48 @@ def group_into_sections(lines: list, section_gap: float = 5.0) -> list:
     if cur:
         sections.append(cur)
     return sections
+
+
+# ═══════════════════════════════════════════════════════════
+#  JSON input (structured mode — skip all auto-grouping)
+# ═══════════════════════════════════════════════════════════
+
+def load_json(json_path: str):
+    """
+    Load structured JSON from tolrc.py.
+
+    Returns: (title, artist, sections) where sections = [[line, ...], ...]
+             line = [(timestamp, character), ...]
+    """
+    with open(json_path, 'r', encoding='utf-8') as f:
+        data = json.load(f)
+
+    title = data.get("title", "")
+    artist = data.get("artist", "")
+
+    sections = []
+    for sec in data.get("sections", []):
+        sec_lines = []
+        for line in sec:
+            entries = [(item["start"], item["text"]) for item in line]
+            sec_lines.append(entries)
+        sections.append(sec_lines)
+
+    return title, artist, sections
+
+
+# ═══════════════════════════════════════════════════════════
+#  Audio helpers
+# ═══════════════════════════════════════════════════════════
+
+def get_duration(audio_path: str) -> float:
+    """Get audio duration in seconds using ffprobe."""
+    result = subprocess.run([
+        'ffprobe', '-v', 'error', '-show_entries',
+        'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1',
+        audio_path,
+    ], capture_output=True, text=True, check=True)
+    return float(result.stdout.strip())
 
 
 # ═══════════════════════════════════════════════════════════
@@ -146,7 +172,7 @@ def generate_ass(
     title: str = "",
     artist: str = "",
     font_name: str = "Noto Sans CJK HK",
-    font_size: int = 58,
+    font_size: int = 108,
     resolution: tuple = (1920, 1080),
 ) -> None:
     """
@@ -164,15 +190,12 @@ def generate_ass(
     all_lines = [ln for sec in sections for ln in sec]
 
     # Map global line index → (section_idx, local_idx)
-    line_map = []          # [(sec_idx, local_idx), ...]
+    line_map = []
     for si, sec in enumerate(sections):
         for li in range(len(sec)):
             line_map.append((si, li))
 
     # ── Compute karaoke end-times ──
-    #   Within section: end right before next line (continuous display).
-    #   Section last:   clear 2s after singing finishes → clean break.
-    #   Very last line: hold a few seconds after singing ends.
     n = len(all_lines)
     k_end = []
     for gidx in range(n):
@@ -186,26 +209,20 @@ def generate_ass(
         if is_last_overall:
             k_end.append(min(last_t + 4.0, video_duration))
         elif is_last_in_section:
-            # Clear 2s after last character; countdown fills remaining gap
             k_end.append(last_t + 2.0)
         else:
-            # Continuous — extend exactly to next line start (seamless transition)
             nxt_start = all_lines[gidx + 1][0][0]
-            k_end.append(nxt_start + 0.02)   # tiny overlap for zero-flicker handover
+            k_end.append(nxt_start + 0.02)
         k_end[gidx] = max(k_end[gidx], last_t + 0.3)
 
-    # ── Vertical layout (bottom area with 天地 headroom) ──
-    # Even lines live at upper position; odd lines live at lower position.
-    # Each line stays at its own position through preview → karaoke — zero jump.
-    # Align 1=bottom-left, 3=bottom-right, 2=bottom-centre
-    # MarginV = pixels from BOTTOM (larger = higher up)
-    mv_upper = int(py * 0.26)   # even lines ~280px from bottom
-    mv_lower = int(py * 0.12)   # odd  lines ~130px from bottom
-    mv_cd    = int(py * 0.26)   # countdown same as upper
+    # ── Vertical layout ──
+    mv_upper = int(py * 0.26)
+    mv_lower = int(py * 0.12)
+    mv_cd_above = mv_upper + font_size + 30   # countdown above upper (left) subtitle
+    mv_cd_side  = mv_lower                     # countdown beside lower (right) subtitle
     m_sides  = int(px * 0.08)
 
     with open(output_path, 'w', encoding='utf-8') as f:
-        # ── Header ──
         f.write(
             '[Script Info]\n'
             'Title: Karaoke\n'
@@ -216,9 +233,6 @@ def generate_ass(
             'YCbCr Matrix: TV.709\n\n'
         )
 
-        # ── Styles ──
-        # Even lines = upper-left, odd lines = lower-right.
-        # Each line keeps the same position in both preview and karaoke.
         f.write(
             '[V4+ Styles]\n'
             'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, '
@@ -227,44 +241,37 @@ def generate_ass(
             'Alignment, MarginL, MarginR, MarginV, Encoding\n'
         )
 
-        # Even_K : upper-left, karaoke (orange↔white)
         f.write(
             f'Style: Even_K,{font_name},{font_size},&H0000A5FF,&H00FFFFFF,'
             f'&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,4,2,'
             f'1,{m_sides},0,{mv_upper},1\n'
         )
-        # Even_P : upper-left, preview (white)
         f.write(
             f'Style: Even_P,{font_name},{font_size},&H00FFFFFF,&H00FFFFFF,'
             f'&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,3,1,'
             f'1,{m_sides},0,{mv_upper},1\n'
         )
-        # Odd_K  : lower-right, karaoke (orange↔white)
         f.write(
             f'Style: Odd_K,{font_name},{font_size},&H0000A5FF,&H00FFFFFF,'
             f'&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,4,2,'
             f'3,0,{m_sides},{mv_lower},1\n'
         )
-        # Odd_P  : lower-right, preview (white)
         f.write(
             f'Style: Odd_P,{font_name},{font_size},&H00FFFFFF,&H00FFFFFF,'
             f'&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,3,1,'
             f'3,0,{m_sides},{mv_lower},1\n'
         )
-        # Countdown (Align 2 = bottom-centre)
         f.write(
             f'Style: Countdown,{font_name},{font_size + 10},&H0000A5FF,&H00404060,'
             f'&H00000000,&H80000000,1,0,0,0,100,100,4,0,1,4,2,'
-            f'2,0,0,{mv_cd},1\n'
+            f'1,{m_sides},0,0,1\n'
         )
-        # Title
         f.write(
             f'Style: Title,{font_name},34,&H00CCCCFF,&H00FFFFFF,'
             f'&H00000000,&H80000000,0,0,0,0,100,100,4,0,1,2,1,'
             f'8,10,10,30,1\n'
         )
 
-        # ── Events ──
         f.write('\n[Events]\n'
                 'Format: Layer, Start, End, Style, Name, '
                 'MarginL, MarginR, MarginV, Effect, Text\n')
@@ -285,14 +292,13 @@ def generate_ass(
             l_end = k_end[gidx]
             l_text = ''.join(ch for _, ch in ln)
 
-            # Fixed position: even lines → upper-left, odd → lower-right
             is_even = (loc_i % 2 == 0)
             k_style = 'Even_K' if is_even else 'Odd_K'
 
             is_first_in_section = (loc_i == 0)
             is_last_in_section  = (loc_i == len(sections[sec_i]) - 1)
 
-            # ── Countdown (before first line of ANY section) ──
+            # ── Countdown ──
             if is_first_in_section:
                 if gidx == 0:
                     cd_start = max(0.5, l_start - 4.0)
@@ -309,17 +315,22 @@ def generate_ass(
                     for k in range(rem):
                         durs[k] += 1
                     cd_text = ''.join(f"{{\\kf{d}}}●" for d in durs)
+                    # Position countdown relative to upcoming line:
+                    #  left-aligned (even): above the subtitle
+                    #  right-aligned (odd): to the left, same height
+                    cd_mv = mv_cd_above if is_even else mv_cd_side
                     f.write(f'Dialogue: 0,{_ts(cd_start)},{_ts(cd_end)},'
-                            f'Countdown,,0,0,0,,{cd_text}\n')
-                    # First line of section is always even → upper-left preview
+                            f'Countdown,,0,0,{cd_mv},,{cd_text}\n')
+                    # Preview the upcoming first line at its actual position
+                    preview_style = 'Even_P' if is_even else 'Odd_P'
                     f.write(f'Dialogue: 2,{_ts(cd_start)},{_ts(l_start)},'
-                            f'Even_P,,0,0,0,,{{\\fade(300,200)}}{l_text}\n')
+                            f'{preview_style},,0,0,0,,{{\\fade(300,200)}}{l_text}\n')
 
-            # ── Karaoke (line stays at its fixed position) ──
+            # ── Karaoke ──
             f.write(f'Dialogue: 1,{_ts(l_start)},{_ts(l_end)},'
                     f'{k_style},,0,0,0,,{_kf(ln)}\n')
 
-            # ── Preview of next line (only within same section) ──
+            # ── Preview of next line ──
             if not is_last_in_section:
                 next_loc = loc_i + 1
                 next_even = (next_loc % 2 == 0)
@@ -330,7 +341,7 @@ def generate_ass(
 
 
 # ═══════════════════════════════════════════════════════════
-#  Video & Audio helpers
+#  Video & Audio render
 # ═══════════════════════════════════════════════════════════
 
 def create_background(duration: float, out: str,
@@ -343,29 +354,41 @@ def create_background(duration: float, out: str,
     ], check=True, capture_output=True)
 
 
-def mix_audio(vocal: str, accomp: str, out: str,
-              vocal_db: float = -6.0) -> float:
-    vo = AudioSegment.from_mp3(vocal)
-    ac = AudioSegment.from_mp3(accomp)
-    mx = max(len(vo), len(ac))
-    if len(vo) < mx:
-        vo += AudioSegment.silent(duration=mx - len(vo))
-    if len(ac) < mx:
-        ac += AudioSegment.silent(duration=mx - len(ac))
-    combined = ac.overlay(vo + vocal_db)
-    combined.export(out, format='wav')
-    return mx / 1000.0
+def render(bg: str, accomp: str, ass: str, out: str,
+           vocal: str | None = None) -> None:
+    """
+    Render MKV with 1 or 2 audio tracks.
 
-
-def render(bg: str, audio: str, ass: str, out: str) -> None:
-    subprocess.run([
-        'ffmpeg', '-y', '-i', bg, '-i', audio,
-        '-vf', f'ass={ass}',
-        '-c:v', 'libx264', '-preset', 'medium', '-crf', '17',
-        '-c:a', 'aac', '-b:a', '320k',
-        '-shortest', '-map', '0:v:0', '-map', '1:a:0',
-        out,
-    ], check=True)
+    - Track 1 (default): accompaniment only → "伴唱"
+    - Track 2 (optional): original vocal → "原唱"
+    """
+    if vocal is None:
+        subprocess.run([
+            'ffmpeg', '-y', '-i', bg, '-i', accomp,
+            '-vf', f'ass={ass}',
+            '-c:v', 'libx264', '-preset', 'medium', '-crf', '17',
+            '-c:a', 'aac', '-b:a', '320k',
+            '-shortest', '-map', '0:v:0', '-map', '1:a:0',
+            '-metadata:s:a:0', 'title=伴唱',
+            out,
+        ], check=True)
+    else:
+        subprocess.run([
+            'ffmpeg', '-y',
+            '-i', bg,
+            '-i', accomp,
+            '-i', vocal,
+            '-vf', f'ass={ass}',
+            '-c:v', 'libx264', '-preset', 'medium', '-crf', '17',
+            '-c:a:0', 'aac', '-b:a:0', '320k',
+            '-c:a:1', 'aac', '-b:a:1', '320k',
+            '-map', '0:v:0',
+            '-map', '1:a:0',
+            '-map', '2:a:0',
+            '-metadata:s:a:0', 'title=伴唱',
+            '-metadata:s:a:1', 'title=原唱',
+            out,
+        ], check=True)
 
 
 # ═══════════════════════════════════════════════════════════
@@ -374,24 +397,38 @@ def render(bg: str, audio: str, ass: str, out: str) -> None:
 
 def main():
     ap = argparse.ArgumentParser(
-        description='Generate classic karaoke MKV from LRC + vocal/accomp MP3.')
-    ap.add_argument('--lrc', default='karaoke.lrc')
-    ap.add_argument('--vocal', default='思念观世音.mp3')
-    ap.add_argument('--accomp',
-                    default='separated/htdemucs_ft/思念观世音/no_vocals.mp3')
-    ap.add_argument('--output', default='karaoke.mkv')
-    ap.add_argument('--font', default='Noto Sans CJK HK')
-    ap.add_argument('--font-size', type=int, default=58)
-    ap.add_argument('--title', default='思念观世音')
-    ap.add_argument('--artist', default='李志')
+        description='Generate karaoke MKV from structured JSON or raw LRC.')
+    ap.add_argument('--json', default=None,
+                    help='Structured JSON from tolrc.py (structured mode)')
+    ap.add_argument('--lrc', default=None,
+                    help='Raw LRC file (legacy auto-grouping mode)')
+    ap.add_argument('--accomp', required=True,
+                    help='Accompaniment MP3 (no_vocals) → default audio track')
+    ap.add_argument('--vocal', default=None,
+                    help='Original vocal MP3 → second audio track (原唱)')
+    ap.add_argument('--output', default='karaoke.mkv',
+                    help='Output MKV path')
+    ap.add_argument('--font', default='Noto Sans CJK HK',
+                    help='Subtitle font')
+    ap.add_argument('--font-size', type=int, default=108,
+                    help='Subtitle font size')
+    ap.add_argument('--title', default='',
+                    help='Song title')
+    ap.add_argument('--artist', default='',
+                    help='Artist name')
     ap.add_argument('--line-gap', type=float, default=1.0,
-                    help='Min gap (s) between chars to form a line')
+                    help='[LRC mode] Min gap (s) between chars to form a line')
     ap.add_argument('--section-gap', type=float, default=5.0,
-                    help='Min gap (s) between lines to form a paragraph break')
-    ap.add_argument('--vocal-gain', type=float, default=-6.0)
-    ap.add_argument('--resolution', default='1920x1080')
-    ap.add_argument('--keep-temp', action='store_true')
+                    help='[LRC mode] Min gap (s) between lines to form a paragraph')
+    ap.add_argument('--resolution', default='1920x1080',
+                    help='Video resolution')
+    ap.add_argument('--keep-temp', action='store_true',
+                    help='Keep temporary files')
     args = ap.parse_args()
+
+    if not args.json and not args.lrc:
+        print("✗ 必须提供 --json 或 --lrc")
+        sys.exit(1)
 
     try:
         w_str, h_str = args.resolution.split('x')
@@ -400,53 +437,118 @@ def main():
         print(f"Bad resolution '{args.resolution}', using 1920x1080")
         w, h = 1920, 1080
 
-    for label, p in [('LRC', args.lrc), ('Vocal', args.vocal),
-                      ('Accompaniment', args.accomp)]:
-        if not os.path.exists(p):
-            print(f"✗ {label} not found: {p}")
-            sys.exit(1)
+    # ── Validate inputs ──
+    if not os.path.exists(args.accomp):
+        print(f"✗ Accompaniment not found: {args.accomp}")
+        sys.exit(1)
+    if args.vocal and not os.path.exists(args.vocal):
+        print(f"✗ Vocal not found: {args.vocal}")
+        sys.exit(1)
 
     tmp = tempfile.mkdtemp(prefix='karaoke_')
     try:
-        print("[1/7] Parsing LRC …")
-        entries = parse_lrc(args.lrc)
-        print(f"      {len(entries)} character entries")
+        if args.json:
+            # ═══════════════ STRUCTURED MODE ═══════════════
+            if not os.path.exists(args.json):
+                print(f"✗ JSON not found: {args.json}")
+                sys.exit(1)
 
-        print(f"[2/7] Grouping lines  (char-gap ≥ {args.line_gap}s) …")
-        lines = group_into_lines(entries, args.line_gap)
-        print(f"      {len(lines)} lines")
+            print("[1/5] Loading structured JSON …")
+            title, artist, sections = load_json(args.json)
+            title = args.title or title
+            artist = args.artist or artist
+            n_lines = sum(len(s) for s in sections)
+            print(f"       {len(sections)} section(s), {n_lines} line(s)")
 
-        print(f"[3/7] Grouping sections  (line-gap ≥ {args.section_gap}s) …")
-        sections = group_into_sections(lines, args.section_gap)
-        print(f"      {len(sections)} paragraph(s)")
-        for si, sec in enumerate(sections):
-            t0 = sec[0][0][0]
-            t1 = sec[-1][-1][0]
-            print(f"      ── Section {si+1} ({len(sec)} lines, "
-                  f"{t0:.1f}s – {t1:.1f}s) ──")
-            for li, ln in enumerate(sec):
-                txt = ''.join(c for _, c in ln)
-                print(f"         {'↑' if li%2==0 else '↓'} [{_ts(ln[0][0])}]  {txt}")
-        print()
+            print("[2/5] Computing audio duration …")
+            dur_accomp = get_duration(args.accomp)
+            dur = dur_accomp
+            if args.vocal:
+                dur_vocal = get_duration(args.vocal)
+                dur = max(dur_accomp, dur_vocal)
+                print(f"       accomp {dur_accomp:.1f}s, vocal {dur_vocal:.1f}s → video {dur:.1f}s")
+            else:
+                print(f"       {dur:.1f}s")
 
-        print("[4/7] Mixing audio …")
-        audio = os.path.join(tmp, 'mixed.wav')
-        dur = mix_audio(args.vocal, args.accomp, audio, args.vocal_gain)
-        print(f"      {dur:.1f}s  (vocal {args.vocal_gain:+.0f} dB)")
+            print("[3/5] Generating ASS …")
+            ass = os.path.join(tmp, 'karaoke.ass')
+            generate_ass(sections, dur, ass,
+                         title=title, artist=artist,
+                         font_name=args.font, font_size=args.font_size,
+                         resolution=(w, h))
 
-        print("[5/7] Generating ASS …")
-        ass = os.path.join(tmp, 'karaoke.ass')
-        generate_ass(sections, dur, ass,
-                     title=args.title, artist=args.artist,
-                     font_name=args.font, font_size=args.font_size,
-                     resolution=(w, h))
+            print("[4/5] Background video …")
+            bg = os.path.join(tmp, 'bg.mp4')
+            create_background(dur, bg, w, h)
 
-        print("[6/7] Background video …")
-        bg = os.path.join(tmp, 'bg.mp4')
-        create_background(dur, bg, w, h)
+            print("[5/5] Rendering → MKV …")
+            render(bg, args.accomp, ass, args.output, vocal=args.vocal)
 
-        print("[7/7] Rendering → MKV …")
-        render(bg, audio, ass, args.output)
+        else:
+            # ═══════════════ LEGACY LRC MODE ═══════════════
+            from pydub import AudioSegment
+
+            if not os.path.exists(args.lrc):
+                print(f"✗ LRC not found: {args.lrc}")
+                sys.exit(1)
+
+            print("[1/7] Parsing LRC …")
+            entries = parse_lrc(args.lrc)
+            print(f"      {len(entries)} character entries")
+
+            print(f"[2/7] Grouping lines  (char-gap ≥ {args.line_gap}s) …")
+            lines = group_into_lines(entries, args.line_gap)
+            print(f"      {len(lines)} lines")
+
+            print(f"[3/7] Grouping sections  (line-gap ≥ {args.section_gap}s) …")
+            sections = group_into_sections(lines, args.section_gap)
+            print(f"      {len(sections)} paragraph(s)")
+            for si, sec in enumerate(sections):
+                t0 = sec[0][0][0]
+                t1 = sec[-1][-1][0]
+                print(f"      ── Section {si+1} ({len(sec)} lines, "
+                      f"{t0:.1f}s – {t1:.1f}s) ──")
+                for li, ln in enumerate(sec):
+                    txt = ''.join(c for _, c in ln)
+                    print(f"         {'↑' if li%2==0 else '↓'} [{_ts(ln[0][0])}]  {txt}")
+            print()
+
+            # In legacy mode, if vocal is provided, mix it with accomp
+            if args.vocal:
+                print("[4/7] Mixing audio (accomp + guide vocal) …")
+                vo = AudioSegment.from_mp3(args.vocal)
+                ac = AudioSegment.from_mp3(args.accomp)
+                mx = max(len(vo), len(ac))
+                if len(vo) < mx:
+                    vo += AudioSegment.silent(duration=mx - len(vo))
+                if len(ac) < mx:
+                    ac += AudioSegment.silent(duration=mx - len(ac))
+                combined = ac.overlay(vo - 6.0)
+                audio = os.path.join(tmp, 'mixed.wav')
+                combined.export(audio, format='wav')
+                dur = mx / 1000.0
+                print(f"      {dur:.1f}s  (vocal -6 dB)")
+                vocal_for_render = None
+            else:
+                print("[4/7] Using accompaniment only …")
+                dur = get_duration(args.accomp)
+                audio = args.accomp
+                vocal_for_render = None
+                print(f"      {dur:.1f}s")
+
+            print("[5/7] Generating ASS …")
+            ass = os.path.join(tmp, 'karaoke.ass')
+            generate_ass(sections, dur, ass,
+                         title=args.title, artist=args.artist,
+                         font_name=args.font, font_size=args.font_size,
+                         resolution=(w, h))
+
+            print("[6/7] Background video …")
+            bg = os.path.join(tmp, 'bg.mp4')
+            create_background(dur, bg, w, h)
+
+            print("[7/7] Rendering → MKV …")
+            render(bg, audio, ass, args.output, vocal=vocal_for_render)
 
         sz = os.path.getsize(args.output) / (1024 * 1024)
         print(f"\n  ✓ {args.output}  ({sz:.1f} MB)")
