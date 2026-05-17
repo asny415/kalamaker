@@ -24,6 +24,7 @@ Usage:
 
 import argparse
 import os
+import shutil
 import sys
 import subprocess
 from pathlib import Path
@@ -44,6 +45,23 @@ def run_step(cmd: list, desc: str, check: bool = True):
         print(f"\n✗ 步骤失败: {desc} (exit code {result.returncode})")
         sys.exit(result.returncode)
     return result
+
+
+def merge_audio_files(input_files: list, output_file: Path):
+    """Merge multiple audio files into one using ffmpeg. Copies if single file."""
+    if not input_files:
+        return False
+    if len(input_files) == 1:
+        shutil.copy2(input_files[0], output_file)
+        return True
+
+    cmd = ["ffmpeg", "-y"]
+    for f in input_files:
+        cmd.extend(["-i", str(f)])
+    labels = "".join(f"[{i}:a]" for i in range(len(input_files)))
+    cmd.extend(["-filter_complex", f"{labels}amix=inputs={len(input_files)}:duration=longest", str(output_file)])
+    result = subprocess.run(cmd, capture_output=True)
+    return result.returncode == 0
 
 
 def main():
@@ -161,6 +179,21 @@ def main():
                      '{"Vocals": "vocals", "Instrumental": "no_vocals"}'],
                     "Step 1/3: audio-separator 分离人声/伴奏"
                 )
+
+            # Demucs-style models output multiple stems (Bass, Drums, Other)
+            # instead of a single Instrumental -> merge non-vocal stems
+            if vocal_sep_path.exists() and not accomp_path.exists():
+                other_stems = sorted(
+                    f for f in sep_out_dir.glob("*.mp3")
+                    if f.name != vocal_sep_path.name
+                )
+                if other_stems:
+                    print(f"  检测到多轨分离输出 (非单一伴奏轨)，合并 {len(other_stems)} 轨 → no_vocals.mp3")
+                    if merge_audio_files(other_stems, accomp_path):
+                        print(f"  ✓ 合并完成: {accomp_path}")
+                    else:
+                        print(f"\n✗ 合并伴奏轨失败")
+                        sys.exit(1)
 
             if not vocal_sep_path.exists() or not accomp_path.exists():
                 print(f"\n✗ 分离输出文件缺失")

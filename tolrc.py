@@ -746,11 +746,14 @@ def match_asr_to_lyrics(asr_outputs, lyrics_lines, verbose=False):
             last_key = line_indices[-1]
             last_gi = line_global.get(last_key)
             if last_gi is not None:
-                ratio, abs_n = _abs_char_overlap(asr_text, lyrics_lines[last_gi][0])
-                if ratio > 0.12 and abs_n >= 2:
-                    if best_match is None or ratio > best_match[2]:
-                        best_match = (mi, 'same', ratio)
-                        best_line_key = last_key
+                # 时序约束: 仅吸收时间上邻近的片段
+                last_seg = seg_indices[-1]
+                if seg_idx > last_seg and seg_idx - last_seg <= 5:
+                    ratio, abs_n = _abs_char_overlap(asr_text, lyrics_lines[last_gi][0])
+                    if ratio > 0.12 and abs_n >= 2:
+                        if best_match is None or ratio > best_match[2]:
+                            best_match = (mi, 'same', ratio)
+                            best_line_key = last_key
 
             # B: next-line absorption (noise extends to next unmatched line)
             if last_gi is not None and last_gi + 1 < len(lyrics_lines):
@@ -758,13 +761,15 @@ def match_asr_to_lyrics(asr_outputs, lyrics_lines, verbose=False):
                 # Check if next line is NOT already matched by another group
                 already_claimed = any(next_key in m[1] for m in matches)
                 if not already_claimed:
-                    ratio, abs_n = _abs_char_overlap(
-                        asr_text, lyrics_lines[last_gi + 1][0])
-                    if ratio > 0.12 and abs_n >= 2:
-                        score = ratio * 0.95  # slight penalty vs same-line
-                        if best_match is None or score > best_match[2]:
-                            best_match = (mi, 'next', score)
-                            best_line_key = next_key
+                    last_seg = seg_indices[-1]
+                    if seg_idx > last_seg and seg_idx - last_seg <= 5:
+                        ratio, abs_n = _abs_char_overlap(
+                            asr_text, lyrics_lines[last_gi + 1][0])
+                        if ratio > 0.12 and abs_n >= 2:
+                            score = ratio * 0.95  # slight penalty vs same-line
+                            if best_match is None or score > best_match[2]:
+                                best_match = (mi, 'next', score)
+                                best_line_key = next_key
 
             # C: prepend to first line (noise before match)
             first_key = line_indices[0]
@@ -773,13 +778,15 @@ def match_asr_to_lyrics(asr_outputs, lyrics_lines, verbose=False):
                 prev_key = (lyrics_lines[first_gi - 1][1], lyrics_lines[first_gi - 1][2])
                 already_claimed = any(prev_key in m[1] for m in matches)
                 if not already_claimed:
-                    ratio, abs_n = _abs_char_overlap(
-                        asr_text, lyrics_lines[first_gi - 1][0])
-                    if ratio > 0.12 and abs_n >= 2:
-                        score = ratio * 0.90  # slight penalty
-                        if best_match is None or score > best_match[2]:
-                            best_match = (mi, 'prev', score)
-                            best_line_key = prev_key
+                    first_seg = seg_indices[0]
+                    if seg_idx < first_seg and first_seg - seg_idx <= 5:
+                        ratio, abs_n = _abs_char_overlap(
+                            asr_text, lyrics_lines[first_gi - 1][0])
+                        if ratio > 0.12 and abs_n >= 2:
+                            score = ratio * 0.90  # slight penalty
+                            if best_match is None or score > best_match[2]:
+                                best_match = (mi, 'prev', score)
+                                best_line_key = prev_key
 
         if best_match is None:
             continue
