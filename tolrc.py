@@ -25,7 +25,9 @@ import sys
 import numpy as np
 import soundfile as sf
 import torch
+import torchaudio
 from qwen_asr import Qwen3ForcedAligner
+from silero_vad import load_silero_vad, get_speech_timestamps
 
 
 # ── Punctuation stripped from text sent to aligner (for cleaner results) ──
@@ -54,101 +56,57 @@ def read_audio(audio_path: str):
 
 
 # ═══════════════════════════════════════════════════════════
-#  VAD — energy-based voice activity detection + gap tracking
+#  VAD — silero-vad voice activity detection + gap tracking
 # ═══════════════════════════════════════════════════════════
 
-def _frame_rms(audio: np.ndarray, frame_len: int, hop: int) -> np.ndarray:
-    """Compute RMS energy per frame. Returns 1-d array of frame energies."""
-    n_frames = max(1, (len(audio) - frame_len) // hop + 1)
-    rms = np.empty(n_frames, dtype=np.float32)
-    for i in range(n_frames):
-        chunk = audio[i * hop : i * hop + frame_len]
-        rms[i] = np.sqrt(np.mean(chunk.astype(np.float64) ** 2) + 1e-12)
-    return rms
+_silero_vad_model = None
+
+def _get_silero_vad():
+    global _silero_vad_model
+    if _silero_vad_model is None:
+        _silero_vad_model = load_silero_vad()
+    return _silero_vad_model
 
 
 def vad_detect(audio: np.ndarray, sr: int,
-               frame_ms: float = 25.0,
-               hop_ms: float = 10.0,
-               threshold_quantile: float = 0.08,
-               threshold_multiplier: float = 2.5,
-               min_speech_s: float = 0.10,
-               min_silence_s: float = 0.30,
-               padding_s: float = 0.05):
+               threshold: float = 0.5,
+               min_speech_duration_ms: int = 500,
+               min_silence_duration_ms: int = 1000,
+               speech_pad_ms: int = 100):
     """
-    Detect speech segments via energy-based VAD.
+    Detect speech segments via silero-vad.
 
     Returns list of (start_sec, end_sec) in original audio timeline.
     """
-    frame_len = int(frame_ms / 1000.0 * sr)
-    hop = int(hop_ms / 1000.0 * sr)
-    if frame_len < 1 or hop < 1:
-        return [(0.0, len(audio) / sr)]
+    audio_tensor = torch.from_numpy(audio.copy()).float()
+    orig_sr = sr
 
-    rms = _frame_rms(audio, frame_len, hop)
-    if len(rms) < 2:
-        return [(0.0, len(audio) / sr)]
-
-    threshold = np.quantile(rms, threshold_quantile) * threshold_multiplier
-    is_speech = rms > threshold
-
-    min_speech_frames = max(1, int(min_speech_s * 1000 / hop_ms))
-    min_silence_frames = max(1, int(min_silence_s * 1000 / hop_ms))
-
-    smoothed = is_speech.copy()
-
-    changed = True
-    while changed:
-        changed = False
-        run = 0
-        for i in range(len(smoothed)):
-            if smoothed[i]:
-                run += 1
-            else:
-                if 0 < run < min_speech_frames:
-                    smoothed[i - run : i] = False
-                    changed = True
-                run = 0
-        if 0 < run < min_speech_frames:
-            smoothed[len(smoothed) - run :] = False
-
-        run = 0
-        for i in range(len(smoothed)):
-            if not smoothed[i]:
-                run += 1
-            else:
-                if 0 < run < min_silence_frames:
-                    smoothed[i - run : i] = True
-                    changed = True
-                run = 0
-        if 0 < run < min_silence_frames:
-            smoothed[len(smoothed) - run :] = True
-
-    segments = []
-    in_speech = False
-    seg_start = 0
-    for i in range(len(smoothed)):
-        t = i * hop / sr
-        if smoothed[i] and not in_speech:
-            seg_start = t
-            in_speech = True
-        elif not smoothed[i] and in_speech:
-            segments.append((seg_start, t))
-            in_speech = False
-    if in_speech:
-        segments.append((seg_start, len(audio) / sr))
-
-    pad_s = padding_s
-    padded = []
-    for s, e in segments:
-        s0 = max(0.0, s - pad_s)
-        e0 = min(len(audio) / sr, e + pad_s)
-        if padded and s0 <= padded[-1][1]:
-            padded[-1] = (padded[-1][0], e0)
+    if sr != 16000:
+        if sr % 16000 == 0:
+            step = sr // 16000
+            audio_tensor = audio_tensor[::step]
+            sr = 16000
         else:
-            padded.append((s0, e0))
+            audio_tensor = torchaudio.functional.resample(
+                audio_tensor, sr, 16000)
+            sr = 16000
 
-    return padded
+    model = _get_silero_vad()
+
+    speeches = get_speech_timestamps(
+        audio_tensor,
+        model,
+        threshold=threshold,
+        sampling_rate=sr,
+        min_speech_duration_ms=min_speech_duration_ms,
+        min_silence_duration_ms=min_silence_duration_ms,
+        speech_pad_ms=speech_pad_ms,
+        return_seconds=True,
+    )
+
+    segments = [(s['start'], min(s['end'], len(audio) / orig_sr))
+                for s in speeches]
+    return segments
 
 
 class VADTracker:
@@ -159,26 +117,20 @@ class VADTracker:
 
     def __init__(self, audio: np.ndarray, sr: int,
                  segments: list = None,
-                 frame_ms: float = 25.0,
-                 hop_ms: float = 10.0,
-                 threshold_quantile: float = 0.08,
-                 threshold_multiplier: float = 2.5,
-                 min_speech_s: float = 0.10,
-                 min_silence_s: float = 0.30,
-                 padding_s: float = 0.05):
+                 threshold: float = 0.5,
+                 min_speech_duration_ms: int = 500,
+                 min_silence_duration_ms: int = 1000,
+                 speech_pad_ms: int = 100):
         self.sr = sr
         self.original_duration = len(audio) / sr
 
         if segments is None:
             segments = vad_detect(
                 audio, sr,
-                frame_ms=frame_ms,
-                hop_ms=hop_ms,
-                threshold_quantile=threshold_quantile,
-                threshold_multiplier=threshold_multiplier,
-                min_speech_s=min_speech_s,
-                min_silence_s=min_silence_s,
-                padding_s=padding_s,
+                threshold=threshold,
+                min_speech_duration_ms=min_speech_duration_ms,
+                min_silence_duration_ms=min_silence_duration_ms,
+                speech_pad_ms=speech_pad_ms,
             )
 
         self.segments = segments
