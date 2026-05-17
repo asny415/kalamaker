@@ -86,14 +86,8 @@ def main():
                     help="字幕字号")
     ap.add_argument("--resolution", default="1920x1080",
                     help="视频分辨率 (默认: 1920x1080)")
-    ap.add_argument("--char-timestamps", action="store_true",
-                    help="tolrc 按字对齐而非按词对齐")
     ap.add_argument("--no-asr", action="store_true",
-                    help="tolrc 禁用 ASR 引导对齐（回退到标准对齐 + refine）")
-    ap.add_argument("--no-vad", action="store_true",
-                    help="tolrc 禁用 VAD 空白去除")
-    ap.add_argument("--no-refine", action="store_true",
-                    help="tolrc 禁用分段精对齐（单遍对齐）")
+                    help="tolrc 禁用 ASR 引导对齐（标准单遍对齐）")
     ap.add_argument("--no-cache", action="store_true",
                     help="tolrc 禁用 VAD+ASR 缓存")
     ap.add_argument("--asr-cache", default=None,
@@ -197,14 +191,8 @@ def main():
                 tolrc_cmd.extend(["--title", args.title])
             if args.artist:
                 tolrc_cmd.extend(["--artist", args.artist])
-            if args.char_timestamps:
-                tolrc_cmd.append("--char-timestamps")
             if args.no_asr:
                 tolrc_cmd.append("--no-asr")
-            if args.no_vad:
-                tolrc_cmd.append("--no-vad")
-            if args.no_refine:
-                tolrc_cmd.append("--no-refine")
             if args.no_cache:
                 tolrc_cmd.append("--no-cache")
             if args.asr_cache:

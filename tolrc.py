@@ -557,182 +557,6 @@ def _enforce_monotonic(sections, rough_boundaries=None):
                     line[i] = (line[i][0], line[i][1] + gap)
 
 
-def refine_by_sections(model, audio, sr, sections, flat_clean, flat_raw,
-                        offsets, language, verbose=False,
-                        rough_json_path=None,
-                        vad_tracker=None):
-    """
-    Two-pass alignment using rough-alignment gap detection.
-
-    Pass 1: full-text alignment → rough per-section boundaries.
-            Gaps between adjacent sections in the rough output reveal
-            where the real section boundaries are — even though absolute
-            timestamps may drift, the relative gap is still detectable.
-
-    Pass 2: for each section, crop audio using the gap-proportioned
-            window and re-align independently.
-
-    If vad_tracker is provided, Pass 1 runs on trimmed (gap-free) audio
-    for better rough alignment, then boundaries are mapped back to the
-    original timeline before Pass 2 refinement.
-    """
-    total_dur = len(audio) / sr
-    if vad_tracker is not None:
-        rough_audio = vad_tracker.trimmed_audio
-    else:
-        rough_audio = audio
-
-    # ── Pass 1: rough full-text alignment ──
-    if vad_tracker is not None:
-        print("  [refine] 第1遍: 全文粗对齐 (VAD去空白后) …")
-    else:
-        print("  [refine] 第1遍: 全文粗对齐 …")
-    results = model.align(
-        audio=(rough_audio, sr),
-        text=flat_clean,
-        language=language,
-    )
-    rough_segments = results[0]
-    rough = map_segments_to_sections(
-        rough_segments, offsets, flat_clean, flat_raw)
-
-    rough_boundaries = []
-    for si, sec in enumerate(rough):
-        if sec and sec[0] and sec[-1]:
-            rough_boundaries.append((sec[0][0][1], sec[-1][-1][1]))
-        else:
-            rough_boundaries.append((0.0, 0.0))
-
-    if vad_tracker is not None:
-        rough_boundaries = vad_tracker.remap_section_boundaries(rough_boundaries)
-        for sec in rough:
-            for line in sec:
-                for i in range(len(line)):
-                    ch, t = line[i]
-                    line[i] = (ch, vad_tracker.to_original_time(t))
-
-    if verbose:
-        print(f"\n  ┌─ 粗对齐段落总览 ─────────────────────────────")
-        for si, sec in enumerate(rough):
-            if not sec:
-                print(f"  │ 段落{si+1}: (空)")
-                continue
-            t0 = sec[0][0][1] if sec and sec[0] else 0
-            t1 = sec[-1][-1][1] if sec and sec[-1] else 0
-            txt = ''.join(ch for line in sec for ch, _ in line)
-            n_chars = sum(len(line) for line in sec)
-            print(f"  │ 段落{si+1}: {t0:7.2f}s – {t1:7.2f}s  "
-                  f"({t1-t0:5.1f}s, {n_chars:3d}字)  "
-                  f"{txt[:30]}{'…' if len(txt) > 30 else ''}")
-        print(f"  └──────────────────────────────────────────\n")
-
-    if rough_json_path:
-        generate_json(rough, rough_json_path)
-        print(f"  [refine] 粗对齐JSON → {rough_json_path}")
-
-    # ── Compute inter-section gaps from rough alignment ──
-    gap_after = []
-    if verbose:
-        print(f"  ┌─ 段间间隔检测 ──────────────────────────────")
-    for si in range(len(sections)):
-        if si + 1 < len(rough) and rough[si] and rough[si][-1] \
-                and rough[si + 1] and rough[si + 1][0]:
-            g = rough[si + 1][0][0][1] - rough[si][-1][-1][1]
-            g = max(g, 0.0)
-            gap_after.append(g)
-            if verbose:
-                print(f"  │ 段{si+1}→段{si+2}: gap = {rough[si+1][0][0][1]:.2f}"
-                      f" - {rough[si][-1][-1][1]:.2f} = {g:.2f}s")
-        else:
-            gap_after.append(5.0)
-            if verbose:
-                print(f"  │ 段{si+1}: (末段/缺失, fallback 5.0s)")
-    if verbose:
-        print(f"  └──────────────────────────────────────────\n")
-
-    if any(g > 1.0 for g in gap_after):
-        big_gaps = [f"{g:.1f}s" for g in gap_after if g > 1.0]
-        print(f"  [refine] 检测到大间隔: {', '.join(big_gaps)}")
-
-    # ── Pass 2: per-section fine alignment ──
-    fine = []
-    for si, sec_lines_raw in enumerate(sections):
-        n_chars = sum(len(l) for l in sec_lines_raw)
-        if n_chars > 80:
-            print(f"  [refine] ⚠ 段落{si+1} 较长 ({n_chars}字), "
-                  f"对齐精度可能下降, 建议在歌词文件中用空行拆分")
-
-        if si >= len(rough) or not rough[si] or not rough[si][0]:
-            fine.append([])
-            continue
-
-        sec = rough[si]
-        start_a = sec[0][0][1]
-        end_a = sec[-1][-1][1]
-
-        if si + 1 < len(rough) and rough[si + 1] and rough[si + 1][0]:
-            next_a = rough[si + 1][0][0][1]
-        else:
-            next_a = total_dur
-
-        crop_start = max(0.0, start_a - 0.5)
-
-        if si < len(sections) - 1:
-            crop_end = min(end_a + max(gap_after[si] * 0.5, 2.0),
-                           next_a - 0.5)
-        else:
-            crop_end = min(total_dur, end_a + 8.0)
-
-        crop_end = max(crop_end, crop_start + 1.0)
-
-        if verbose:
-            print(f"  ┌─ 段落{si+1}/{len(sections)} 窗口计算 ─────"
-                  f"────────────────────")
-            print(f"  │ rough:  {start_a:.2f}s – {end_a:.2f}s  "
-                  f"({end_a - start_a:.1f}s)")
-            print(f"  │ next_a: {next_a:.2f}s  |  gap: {gap_after[si]:.2f}s")
-            print(f"  │ crop:   {crop_start:.2f}s – {crop_end:.2f}s  "
-                  f"({crop_end - crop_start:.1f}s)")
-
-        start_s = int(crop_start * sr)
-        end_s = min(int(crop_end * sr), len(audio))
-        audio_crop = audio[start_s:end_s]
-
-        result_lines = _align_section(
-            model, audio_crop, sr, crop_start,
-            sec_lines_raw, language)
-
-        if result_lines is None:
-            if verbose:
-                print(f"  │ ✗ 无有效文本，跳过")
-                print(f"  └──────────────────────────────────────"
-                      f"──────────\n")
-            fine.append([])
-            continue
-
-        if result_lines and result_lines[0]:
-            t0 = result_lines[0][0][1]
-            t1 = result_lines[-1][-1][1]
-            delta = t0 - start_a
-            txt = ''.join(ch for line in sections[si] for ch in line)
-            print(f"  [refine] 段落{si + 1}/{len(sections)}: "
-                  f"{t0:.1f}s – {t1:.1f}s "
-                  f"(gap={gap_after[si]:.1f}s"
-                  f"{f', 漂移Δ={delta:+.1f}s' if abs(delta) > 1.0 else ''})")
-            if verbose:
-                print(f"  │ refine: {t0:.2f}s – {t1:.2f}s  "
-                      f"({t1 - t0:.1f}s)"
-                      f"{f'  Δ首字={delta:+.1f}s' if abs(delta) > 0.3 else ''}")
-                print(f"  │ 歌词: {txt[:50]}{'…' if len(txt) > 50 else ''}")
-                print(f"  └──────────────────────────────────────"
-                      f"──────────\n")
-
-        fine.append(result_lines)
-
-    _enforce_monotonic(fine, rough_boundaries)
-    return fine
-
-
 def generate_json(sections, output_path: str, title: str = "", artist: str = ""):
     """
     Write structured JSON that make_karaoke.py can consume directly.
@@ -1041,7 +865,7 @@ def match_asr_to_lyrics(asr_outputs, lyrics_lines, verbose=False):
 
 def align_with_asr_guidance(align_model, asr_model, audio, sr,
                              sections, flat_clean, flat_raw, offsets,
-                             language, verbose=False, use_vad=True,
+                             language, verbose=False,
                              vad_asr_cache_path=None):
     """
     VAD → ASR per segment → match to lyrics → forced align per segment.
@@ -1054,7 +878,6 @@ def align_with_asr_guidance(align_model, asr_model, audio, sr,
       4. Align: forced-align matched segment audio with its lyrics lines
       5. Assemble: build structured output with original-timeline timestamps
     """
-    import hashlib
     total_dur = len(audio) / sr
     cache_loaded = False
 
@@ -1077,10 +900,7 @@ def align_with_asr_guidance(align_model, asr_model, audio, sr,
 
     if not cache_loaded:
         # ── Step 1: VAD ──
-        if use_vad:
-            vad_tracker = VADTracker(audio, sr)
-        else:
-            vad_tracker = VADTracker(audio, sr, segments=[(0.0, total_dur)])
+        vad_tracker = VADTracker(audio, sr)
         vad_tracker.print_summary()
         segments = vad_tracker.segments
 
@@ -1246,16 +1066,8 @@ def main():
                     help="Path to Qwen3ForcedAligner model")
     ap.add_argument("--device", default="cuda:0",
                     help="Device (cuda:0 or cpu)")
-    ap.add_argument("--char-timestamps", action="store_true",
-                    help="Return per-character timestamps instead of per-word")
-    ap.add_argument("--refine", action="store_true", default=True,
-                    help="Enable two-pass section refinement (default: on)")
-    ap.add_argument("--no-refine", action="store_false", dest="refine",
-                    help="Disable section refinement (single-pass only)")
     ap.add_argument("--verbose", action="store_true",
                     help="Show detailed alignment debug info")
-    ap.add_argument("--no-vad", action="store_true",
-                    help="Disable VAD gap removal (use original audio directly)")
     ap.add_argument("--asr-model",
                     default="/home/wwq/develope/jetson-containers/data/models/Qwen3-ASR-1.7B",
                     help="Path to Qwen3-ASR model (for segment transcription)")
@@ -1316,7 +1128,6 @@ def main():
         print("[tolrc] 使用 ASR 引导对齐策略 …")
         asr_model = load_asr_model(args.asr_model, args.device)
 
-        use_vad = not args.no_vad
         cache_path = None
         if not args.no_cache:
             cache_path = args.cache or (args.audio + ".vad_asr.json")
@@ -1324,7 +1135,7 @@ def main():
         structured = align_with_asr_guidance(
             model, asr_model, audio, sr,
             sections, lyrics_for_aligner, lyrics_raw, offsets,
-            args.language, verbose=args.verbose, use_vad=use_vad,
+            args.language, verbose=args.verbose,
             vad_asr_cache_path=cache_path)
 
         del asr_model
@@ -1342,69 +1153,29 @@ def main():
         if not use_structure and not args.no_asr:
             print("[tolrc] (无歌词文件, 回退到标准对齐模式)")
         elif args.no_asr:
-            print("[tolrc] (--no-asr, 使用标准对齐模式)")
+            print("[tolrc] (--no-asr, 标准对齐模式)")
 
-        # ═══ Existing VAD-based alignment ═══
-        use_vad = not args.no_vad
-        vad_tracker = None
-        if use_vad:
-            print("[tolrc] VAD 检测空白段 …")
-            vad_tracker = VADTracker(audio, sr)
-            vad_tracker.print_summary()
-            align_audio = vad_tracker.trimmed_audio
-        else:
-            align_audio = audio
+        # ═══ Standard single-pass alignment ═══
+        print(f"[tolrc] 对齐中 (语言: {args.language}) …")
+        results = model.align(
+            audio=(audio, sr),
+            text=lyrics_for_aligner,
+            language=args.language,
+        )
+        segments = results[0]
+        print(f"[tolrc] 对齐完成，共 {len(segments)} 个片段")
 
-        use_refine = use_structure and args.refine and len(sections) > 1
-
-        if use_refine:
-            print("[tolrc] 按段落分段精对齐 …")
-            rough_json_path = os.path.splitext(json_path)[0] + ".rough.json"
-            structured = refine_by_sections(
-                model, audio, sr, sections,
-                lyrics_for_aligner, lyrics_raw, offsets, args.language,
-                verbose=args.verbose,
-                rough_json_path=rough_json_path,
-                vad_tracker=vad_tracker)
-
+        if use_structure:
+            print("[tolrc] 映射到歌词结构 …")
+            structured = map_segments_to_sections(
+                segments, offsets, lyrics_for_aligner, lyrics_raw)
             generate_json(structured, json_path,
                           title=args.title, artist=args.artist)
             print(f"  ✓ JSON → {json_path}")
 
-            generate_lrc_from_sections(structured, args.output,
-                                       title=args.title, artist=args.artist)
-            print(f"  ✓ LRC  → {args.output}")
-
-        else:
-            print(f"[tolrc] 对齐中"
-                  f"{' (VAD去空白后)' if use_vad else ''}"
-                  f" (语言: {args.language}) …")
-            results = model.align(
-                audio=(align_audio, sr),
-                text=lyrics_for_aligner,
-                language=args.language,
-            )
-            segments = results[0]
-            print(f"[tolrc] 对齐完成，共 {len(segments)} 个片段")
-
-            if use_vad:
-                for seg in segments:
-                    seg.start_time = vad_tracker.to_original_time(seg.start_time)
-                    seg.end_time = vad_tracker.to_original_time(seg.end_time)
-
-            if use_structure:
-                if args.refine and len(sections) <= 1:
-                    print("[tolrc] (仅 1 个段落，无需 refine)")
-                print("[tolrc] 映射到歌词结构 …")
-                structured = map_segments_to_sections(
-                    segments, offsets, lyrics_for_aligner, lyrics_raw)
-                generate_json(structured, json_path,
-                              title=args.title, artist=args.artist)
-                print(f"  ✓ JSON → {json_path}")
-
-            generate_lrc(segments, args.output,
-                         title=args.title, artist=args.artist)
-            print(f"  ✓ LRC  → {args.output}")
+        generate_lrc(segments, args.output,
+                     title=args.title, artist=args.artist)
+        print(f"  ✓ LRC  → {args.output}")
 
 
 if __name__ == "__main__":
