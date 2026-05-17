@@ -2,6 +2,7 @@
 *.mp3
 *.lrc
 *.json
+*.flac
 lyrics/
 separated/
 __pycache__/
