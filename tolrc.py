@@ -1074,7 +1074,7 @@ def main():
     ap.add_argument("--no-asr", action="store_true",
                     help="Disable ASR-guided alignment (use VAD+align only)")
     ap.add_argument("--cache", default=None,
-                    help="VAD+ASR cache JSON path (default: <audio>.vad_asr.json)")
+                    help="VAD+ASR 缓存路径 (默认: <output>.vad_asr.json)")
     ap.add_argument("--no-cache", action="store_true",
                     help="Disable VAD+ASR caching")
     args = ap.parse_args()
@@ -1130,7 +1130,7 @@ def main():
 
         cache_path = None
         if not args.no_cache:
-            cache_path = args.cache or (args.audio + ".vad_asr.json")
+            cache_path = args.cache or (os.path.splitext(args.output)[0] + ".vad_asr.json")
 
         structured = align_with_asr_guidance(
             model, asr_model, audio, sr,

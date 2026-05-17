@@ -3,34 +3,33 @@
 Karaoke Video Pipeline — one command from MP3 + lyrics file → dual-audio MKV.
 
 Steps:
-  1. demucs: separate vocals / accompaniment from original MP3
+  1. audio-separator: separate vocals / accompaniment from original MP3
   2. tolrc:  forced alignment → LRC + structured JSON (respects lyrics structure)
   3. make_karaoke: render MKV with dual audio tracks (伴唱 + 原唱)
 
 Audio tracks in output MKV:
-  - Track 1 (default): Accompaniment only (no_vocals.mp3 from demucs)
+  - Track 1 (default): Accompaniment only (no_vocals.mp3 from audio-separator)
   - Track 2:           Original full mix (the input MP3)
 
 Usage:
     python3 run.py 思念观世音.mp3 --lyrics-file lyrics/midian.txt \
         --title "米店" --artist "张玮玮"
 
-    # Skip demucs if already separated
-    python3 run.py song.mp3 --lyrics-file lyrics/song.txt --skip-demucs
+    # Skip separation if already separated
+    python3 run.py song.mp3 --lyrics-file lyrics/song.txt --skip-separate
 
-    # Without lyrics (just demucs → video, using existing LRC/JSON)
+    # Without lyrics (just separate → video, using existing LRC/JSON)
     python3 run.py song.mp3 --no-tolrc
 """
 
 import argparse
 import os
-import re
 import sys
 import subprocess
 from pathlib import Path
 
 
-DEMUCS_MODEL = "htdemucs_ft"
+SEPARATOR_MODEL = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
 FORCED_ALIGNER_MODEL = "/home/wwq/develope/jetson-containers/data/models/Qwen3-ForcedAligner-0.6B"
 
 
@@ -55,7 +54,7 @@ def main():
 示例:
   python3 run.py 思念观世音.mp3 --lyrics-file lyrics/midian.txt \\
       --title "米店" --artist "张玮玮"
-  python3 run.py song.mp3 --lyrics-file lyrics/song.txt --skip-demucs
+  python3 run.py song.mp3 --lyrics-file lyrics/song.txt --skip-separate
   python3 run.py song.mp3 --lyrics-file lyrics/song.txt --output my_karaoke.mkv
         """,
     )
@@ -70,14 +69,14 @@ def main():
                     help="歌手名")
     ap.add_argument("--language", default="Chinese",
                     help="歌词语言 (默认: Chinese)")
-    ap.add_argument("--demucs-model", default=DEMUCS_MODEL,
-                    help=f"demucs 模型名 (默认: {DEMUCS_MODEL})")
+    ap.add_argument("--separator-model", default=SEPARATOR_MODEL,
+                    help=f"audio-separator 模型文件名 (默认: {SEPARATOR_MODEL})")
     ap.add_argument("--aligner-model", default=FORCED_ALIGNER_MODEL,
                     help="Qwen3ForcedAligner 模型路径")
     ap.add_argument("--device", default="cuda:0",
                     help="对齐模型设备 (默认: cuda:0, 无GPU用 cpu)")
-    ap.add_argument("--skip-demucs", action="store_true",
-                    help="跳过 demucs 分离步骤")
+    ap.add_argument("--skip-separate", action="store_true",
+                    help="跳过人声/伴奏分离步骤")
     ap.add_argument("--no-tolrc", action="store_true",
                     help="跳过 tolrc 对齐步骤（使用已有的 LRC/JSON）")
     ap.add_argument("--font", default="Noto Sans CJK HK",
@@ -91,7 +90,7 @@ def main():
     ap.add_argument("--no-cache", action="store_true",
                     help="tolrc 禁用 VAD+ASR 缓存")
     ap.add_argument("--asr-cache", default=None,
-                    help="tolrc VAD+ASR 缓存路径（默认: <audio>.vad_asr.json）")
+                    help="tolrc VAD+ASR 缓存路径（默认: lrc/<歌名>.vad_asr.json）")
     ap.add_argument("--keep-temp", action="store_true",
                     help="保留中间文件")
     ap.add_argument("--verbose", action="store_true",
@@ -110,11 +109,11 @@ def main():
     # ── Compute paths ──
     input_path = Path(args.input).resolve()
     song_name = input_path.stem
-    base_dir = Path(__file__).resolve().parent   # script dir, not input dir
+    base_dir = Path(__file__).resolve().parent
 
-    demucs_out_dir = base_dir / "separated" / args.demucs_model / song_name
-    vocal_sep_path = demucs_out_dir / "vocals.mp3"
-    accomp_path = demucs_out_dir / "no_vocals.mp3"
+    sep_out_dir = base_dir / "separated" / song_name
+    vocal_sep_path = sep_out_dir / "vocals.mp3"
+    accomp_path = sep_out_dir / "no_vocals.mp3"
 
     # Generated files go into organised subdirectories
     lrc_dir = base_dir / "lrc"
@@ -139,30 +138,32 @@ def main():
 
     try:
         # ═══════════════════════════════════════════
-        # Step 1: demucs
+        # Step 1: audio-separator
         # ═══════════════════════════════════════════
-        if args.skip_demucs:
+        if args.skip_separate:
             if vocal_sep_path.exists() and accomp_path.exists():
-                print(f"\n[1/3] ⏭  跳过 demucs (已找到分离文件)")
+                print(f"\n[1/3] ⏭  跳过分离 (已找到分离文件)")
             else:
-                print(f"\n✗ --skip-demucs 但找不到:")
+                print(f"\n✗ --skip-separate 但找不到:")
                 print(f"   {vocal_sep_path}")
                 print(f"   {accomp_path}")
                 sys.exit(1)
         else:
             if vocal_sep_path.exists() and accomp_path.exists():
-                print(f"\n[1/3] ⏭  已存在分离文件，跳过 demucs")
+                print(f"\n[1/3] ⏭  已存在分离文件，跳过分离")
             else:
                 run_step(
-                    ["demucs", "--two-stems=vocals", "--mp3",
-                     "-n", args.demucs_model,
-                     "-o", str(base_dir / "separated"),
-                     str(input_path)],
-                    "Step 1/3: demucs 分离人声/伴奏"
+                    ["audio-separator", str(input_path),
+                     "--model_filename", args.separator_model,
+                     "--output_dir", str(sep_out_dir),
+                     "--output_format", "MP3",
+                     "--custom_output_names",
+                     '{"Vocals": "vocals", "Instrumental": "no_vocals"}'],
+                    "Step 1/3: audio-separator 分离人声/伴奏"
                 )
 
             if not vocal_sep_path.exists() or not accomp_path.exists():
-                print(f"\n✗ demucs 输出文件缺失")
+                print(f"\n✗ 分离输出文件缺失")
                 print(f"   期望: {vocal_sep_path}")
                 print(f"   期望: {accomp_path}")
                 sys.exit(1)
