@@ -541,6 +541,181 @@ def generate_json(sections, output_path: str, title: str = "", artist: str = "")
         json.dump(data, f, ensure_ascii=False, indent=2)
 
 
+def load_aligned_cache(cache_path: str):
+    """Load structured alignment data from cache JSON.
+
+    Returns sections in the same format as align_with_asr_guidance():
+    [[[(ch, t), ...], ...], ...]  (section → line → char+timestamp)
+    """
+    with open(cache_path, 'r', encoding='utf-8') as f:
+        data = json.load(f)
+    sections = []
+    for sec in data.get('sections', []):
+        sec_lines = []
+        for line in sec:
+            sec_lines.append([(item['text'], item['start']) for item in line])
+        sections.append(sec_lines)
+    print(f"[tolrc] 从缓存加载对齐结果: {cache_path}")
+    print(f"        {len(sections)} 个段落, "
+          f"{sum(len(s) for s in sections)} 行")
+    return sections
+
+
+def save_aligned_cache(structured, cache_path: str):
+    """Save structured alignment data to cache JSON."""
+    data = {
+        "sections": [
+            [
+                [{"text": ch, "start": t} for ch, t in line]
+                for line in sec
+            ]
+            for sec in structured
+        ],
+    }
+    os.makedirs(os.path.dirname(cache_path) or '.', exist_ok=True)
+    with open(cache_path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    print(f"[tolrc] 对齐缓存 → {cache_path}")
+
+
+def save_segment_cache(matches, segments, sections, sr, total_dur, cache_path: str):
+    """Save pre-alignment segmentation data (VAD boundaries + matched lyrics).
+
+    Users can edit 'start'/'end' in this file to correct segment boundaries,
+    then re-run to get better forced-alignment results without editing per-character
+    timestamps.
+    """
+    seg_records = []
+    for seg_indices, matched_indices, _conf in matches:
+        first_seg = seg_indices[0]
+        last_seg = seg_indices[-1]
+        seg_start, _ = segments[first_seg]
+        _, seg_end = segments[last_seg]
+
+        lines = []
+        for si, li in matched_indices:
+            lines.append({
+                "section": int(si),
+                "line": int(li),
+                "text": sections[si][li],
+            })
+
+        seg_records.append({
+            "vad_indices": [int(i) for i in seg_indices],
+            "start": round(seg_start, 3),
+            "end": round(seg_end, 3),
+            "line_count": len(matched_indices),
+            "lines": lines,
+        })
+
+    data = {
+        "audio_duration_s": round(total_dur, 3),
+        "sample_rate": sr,
+        "alignment_segments": seg_records,
+    }
+    os.makedirs(os.path.dirname(cache_path) or '.', exist_ok=True)
+    with open(cache_path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    print(f"[tolrc] 分段边界缓存 → {cache_path}")
+
+
+def load_segment_cache(cache_path: str):
+    """Load segmentation boundaries from cache.
+
+    Returns list of (start, end, [(section_idx, line_idx, raw_text), ...])
+    ready to feed into forced-alignment step.
+    """
+    with open(cache_path, 'r', encoding='utf-8') as f:
+        data = json.load(f)
+
+    seg_list = []
+    total_lines = 0
+    for seg in data.get("alignment_segments", []):
+        start = seg["start"]
+        end = seg["end"]
+        lines = [(l["section"], l["line"], l["text"]) for l in seg.get("lines", [])]
+        seg_list.append((start, end, lines))
+        total_lines += len(lines)
+
+    if not seg_list:
+        raise ValueError("缓存中没有有效分段")
+
+    print(f"[tolrc] 从分段缓存加载: {cache_path}")
+    print(f"        {len(seg_list)} 个对齐段, {total_lines} 行歌词")
+    return seg_list
+
+
+def _run_forced_alignment(align_model, audio, sr, segments_data,
+                           sections, language, verbose=False):
+    """Run forced alignment on each segment (step 4).
+
+    segments_data: list of (start, end, [(si, li, raw_text), ...])
+    Returns all_results dict.
+    """
+    print("[tolrc] 逐段强制对齐 …")
+    all_results = {}
+
+    for seg_idx, (seg_start, seg_end, lines) in enumerate(segments_data):
+        s_samp = max(0, int(seg_start * sr))
+        e_samp = min(len(audio), int(seg_end * sr))
+        segment_audio = audio[s_samp:e_samp]
+        if len(segment_audio) < sr * 0.1:
+            continue
+
+        seg_lines_raw = [text for _, _, text in lines]
+        sec_line_keys = [(si, li) for si, li, _ in lines]
+
+        result_lines = _align_section(
+            align_model, segment_audio, sr, seg_start,
+            seg_lines_raw, language)
+
+        if result_lines is None:
+            if verbose:
+                raw_preview = ''.join(seg_lines_raw)[:30]
+                print(f"  [align] 片段{seg_idx+1}: 对齐失败, 跳过 "
+                      f"\"{raw_preview}…\"")
+            continue
+
+        for (si, li), line_chars in zip(sec_line_keys, result_lines):
+            if si not in all_results:
+                all_results[si] = {}
+            all_results[si][li] = line_chars
+
+        if verbose:
+            t0 = result_lines[0][0][1] if result_lines and result_lines[0] else seg_start
+            t1 = (result_lines[-1][-1][1] if result_lines and result_lines[-1]
+                  else seg_end)
+            raw_preview = ''.join(seg_lines_raw)[:40]
+            print(f"  [align] 片段{seg_idx+1} ({seg_start:.1f}s-{seg_end:.1f}s): "
+                  f"{t0:.1f}s-{t1:.1f}s "
+                  f"({len(lines)}行) "
+                  f"\"{raw_preview}{'…' if len(raw_preview)>40 else ''}\"")
+
+    return all_results
+
+
+def _assemble_structured(all_results, sections):
+    """Step 5: build structured sections from all_results dict."""
+    print("[tolrc] 组装输出结构 …")
+    structured = []
+    unmatched_count = 0
+    for si in range(len(sections)):
+        sec_result = []
+        for li in range(len(sections[si])):
+            if si in all_results and li in all_results[si]:
+                sec_result.append(all_results[si][li])
+            else:
+                unmatched_count += 1
+                sec_result.append([(ch, 0.0) for ch in sections[si][li]])
+        structured.append(sec_result)
+
+    if unmatched_count:
+        print(f"[tolrc] ⚠ {unmatched_count} 行歌词未匹配到音频片段")
+
+    _enforce_monotonic(structured)
+    return structured
+
+
 # ═══════════════════════════════════════════════════════════
 #  ASR-guided alignment — VAD → ASR per segment → lyrics
 #  matching → per-sentence forced alignment
@@ -825,7 +1000,8 @@ def match_asr_to_lyrics(asr_outputs, lyrics_lines, verbose=False):
 def align_with_asr_guidance(align_model, asr_model, audio, sr,
                              sections, flat_clean, flat_raw, offsets,
                              language, verbose=False,
-                             vad_asr_cache_path=None):
+                             vad_asr_cache_path=None,
+                             segment_cache_path=None):
     """
     VAD → ASR per segment → match to lyrics → forced align per segment.
 
@@ -839,6 +1015,19 @@ def align_with_asr_guidance(align_model, asr_model, audio, sr,
     """
     total_dur = len(audio) / sr
     cache_loaded = False
+    matches = None
+
+    # ── Try loading segmentation cache (skip VAD/ASR/Matching → run Step 4) ──
+    if segment_cache_path and os.path.exists(segment_cache_path):
+        try:
+            seg_list = load_segment_cache(segment_cache_path)
+            print(f"[tolrc] 跳过 VAD/ASR/匹配, 使用分段缓存直接对齐")
+            all_results = _run_forced_alignment(
+                align_model, audio, sr, seg_list,
+                sections, language, verbose=verbose)
+            return _assemble_structured(all_results, sections)
+        except Exception as e:
+            print(f"[tolrc] ⚠ 分段缓存加载失败 ({e}), 重新运行对齐")
 
     # ── Step 0: try loading from cache ──
     if vad_asr_cache_path and os.path.exists(vad_asr_cache_path):
@@ -900,6 +1089,11 @@ def align_with_asr_guidance(align_model, asr_model, audio, sr,
     print(f"[tolrc] 匹配成功: {len(matches)} 组 (覆盖 "
           f"{sum(len(m[1]) for m in matches)} 行歌词)")
 
+    # ── Save segmentation cache (pre-alignment) ──
+    if segment_cache_path and matches:
+        save_segment_cache(matches, segments, sections, sr, total_dur,
+                           segment_cache_path)
+
     # ── Verbose: assembly summary ──
     if verbose and (line_assembly or discarded):
         print(f"\n  ┌─ 最终歌词←ASR句 归属总览 ───────────────────")
@@ -926,76 +1120,21 @@ def align_with_asr_guidance(align_model, asr_model, audio, sr,
         print(f"  └──────────────────────────────────────────\n")
 
     # ── Step 4: Forced alignment per matched segment ──
-    print("[tolrc] 逐段强制对齐 …")
-    all_results = {}
-
-    for seg_indices, matched_indices, conf in matches:
+    # Build segments_data from matches + VAD segments
+    segments_data = []
+    for seg_indices, matched_indices, _conf in matches:
         first_seg = seg_indices[0]
         last_seg = seg_indices[-1]
         seg_start, _ = segments[first_seg]
         _, seg_end = segments[last_seg]
-        s_samp = max(0, int(seg_start * sr))
-        e_samp = min(len(audio), int(seg_end * sr))
-        segment_audio = audio[s_samp:e_samp]
-        if len(segment_audio) < sr * 0.1:
-            continue
+        lines = [(si, li, sections[si][li]) for si, li in matched_indices]
+        segments_data.append((seg_start, seg_end, lines))
 
-        seg_lines_raw = []
-        seg_sec_line_keys = []
-        for si, li in matched_indices:
-            seg_lines_raw.append(sections[si][li])
-            seg_sec_line_keys.append((si, li))
+    all_results = _run_forced_alignment(
+        align_model, audio, sr, segments_data,
+        sections, language, verbose=verbose)
 
-        result_lines = _align_section(
-            align_model, segment_audio, sr, seg_start,
-            seg_lines_raw, language)
-
-        if result_lines is None:
-            if verbose:
-                raw_preview = ''.join(seg_lines_raw)[:30]
-                seg_label = (f"片段{first_seg+1}"
-                             if first_seg == last_seg
-                             else f"片段{first_seg+1}-{last_seg+1}")
-                print(f"  [align] {seg_label}: 对齐失败, 跳过 "
-                      f"\"{raw_preview}…\"")
-            continue
-
-        for (si, li), line_chars in zip(seg_sec_line_keys, result_lines):
-            if si not in all_results:
-                all_results[si] = {}
-            all_results[si][li] = line_chars
-
-        if verbose:
-            t0 = result_lines[0][0][1] if result_lines and result_lines[0] else seg_start
-            t1 = (result_lines[-1][-1][1] if result_lines and result_lines[-1]
-                  else seg_end)
-            raw_preview = ''.join(seg_lines_raw)[:40]
-            seg_label = (f"片段{first_seg+1}" if first_seg == last_seg
-                         else f"片段{first_seg+1}-{last_seg+1}")
-            print(f"  [align] {seg_label} ({seg_start:.1f}s-{seg_end:.1f}s): "
-                  f"{t0:.1f}s-{t1:.1f}s "
-                  f"({len(matched_indices)}行) "
-                  f"\"{raw_preview}{'…' if len(raw_preview)>40 else ''}\"")
-
-    # ── Step 5: Assemble structured output ──
-    print("[tolrc] 组装输出结构 …")
-    structured = []
-    unmatched_count = 0
-    for si in range(len(sections)):
-        sec_result = []
-        for li in range(len(sections[si])):
-            if si in all_results and li in all_results[si]:
-                sec_result.append(all_results[si][li])
-            else:
-                unmatched_count += 1
-                sec_result.append([(ch, 0.0) for ch in sections[si][li]])
-        structured.append(sec_result)
-
-    if unmatched_count:
-        print(f"[tolrc] ⚠ {unmatched_count} 行歌词未匹配到音频片段")
-
-    _enforce_monotonic(structured)
-    return structured
+    return _assemble_structured(all_results, sections)
 
 
 # ═══════════════════════════════════════════════════════════
@@ -1036,6 +1175,8 @@ def main():
                     help="VAD+ASR 缓存路径 (默认: <output>.vad_asr.json)")
     ap.add_argument("--no-cache", action="store_true",
                     help="Disable VAD+ASR caching")
+    ap.add_argument("--force", action="store_true",
+                    help="Force re-alignment, ignore existing aligned cache")
     args = ap.parse_args()
 
     # ── Resolve lyrics ──
@@ -1063,17 +1204,33 @@ def main():
         print("✗ 歌词内容为空", file=sys.stderr)
         sys.exit(1)
 
+    # Compute paths
+    json_path = args.json_output
+    if not json_path and use_structure:
+        json_path = os.path.splitext(args.output)[0] + ".karaoke.json"
+    aligned_cache_path = os.path.splitext(args.output)[0] + ".aligned.json"
+    segment_cache_path = os.path.splitext(args.output)[0] + ".segments.json"
+
+    # ── Check aligned cache (final assembled result) ──
+    if use_structure and os.path.exists(aligned_cache_path) and not args.force:
+        try:
+            structured = load_aligned_cache(aligned_cache_path)
+            generate_json(structured, json_path,
+                          title=args.title, artist=args.artist)
+            print(f"  ✓ JSON → {json_path}")
+            generate_lrc_from_sections(structured, args.output,
+                                       title=args.title, artist=args.artist)
+            print(f"  ✓ LRC  → {args.output}")
+            return
+        except Exception as e:
+            print(f"[tolrc] ⚠ 缓存加载失败 ({e}), 重新运行对齐")
+
     # ── Load model & audio ──
     print(f"[tolrc] 加载对齐模型: {args.model}")
     model = load_model(args.model, args.device)
 
     print(f"[tolrc] 读取音频: {args.audio}")
     audio, sr = read_audio(args.audio)
-
-    # Compute JSON output path
-    json_path = args.json_output
-    if not json_path and use_structure:
-        json_path = os.path.splitext(args.output)[0] + ".karaoke.json"
 
     # ── Decide alignment strategy ──
     asr_available = (
@@ -1095,10 +1252,14 @@ def main():
             model, asr_model, audio, sr,
             sections, lyrics_for_aligner, lyrics_raw, offsets,
             args.language, verbose=args.verbose,
-            vad_asr_cache_path=cache_path)
+            vad_asr_cache_path=cache_path,
+            segment_cache_path=(segment_cache_path if use_structure and not args.force else None))
 
         del asr_model
         torch.cuda.empty_cache()
+
+        if use_structure:
+            save_aligned_cache(structured, aligned_cache_path)
 
         generate_json(structured, json_path,
                       title=args.title, artist=args.artist)
@@ -1128,6 +1289,7 @@ def main():
             print("[tolrc] 映射到歌词结构 …")
             structured = map_segments_to_sections(
                 segments, offsets, lyrics_for_aligner, lyrics_raw)
+            save_aligned_cache(structured, aligned_cache_path)
             generate_json(structured, json_path,
                           title=args.title, artist=args.artist)
             print(f"  ✓ JSON → {json_path}")
