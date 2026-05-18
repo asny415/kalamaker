@@ -147,7 +147,7 @@ def main():
                     help="跳过 tolrc 对齐步骤（使用已有的 LRC/JSON）")
     ap.add_argument("--font", default="Noto Sans CJK HK",
                     help="字幕字体")
-    ap.add_argument("--font-size", type=int, default=108,
+    ap.add_argument("--font-size", type=int, default=148,
                     help="字幕字号")
     ap.add_argument("--resolution", default="1920x1080",
                     help="视频分辨率 (默认: 1920x1080)")

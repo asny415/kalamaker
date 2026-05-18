@@ -172,7 +172,7 @@ def generate_ass(
     title: str = "",
     artist: str = "",
     font_name: str = "Noto Sans CJK HK",
-    font_size: int = 108,
+    font_size: int = 148,
     resolution: tuple = (1920, 1080),
 ) -> None:
     """
@@ -216,8 +216,8 @@ def generate_ass(
         k_end[gidx] = max(k_end[gidx], last_t + 0.3)
 
     # ── Vertical layout ──
-    mv_upper = int(py * 0.26)
-    mv_lower = int(py * 0.12)
+    mv_lower = int(font_size)  # depends on font size
+    mv_upper = int(mv_lower + font_size * 1.2)          # upper line above lower line
     mv_cd_above = mv_upper + font_size + 30   # countdown above upper (left) subtitle
     mv_cd_side  = mv_lower                     # countdown beside lower (right) subtitle
     m_sides  = int(px * 0.08)
