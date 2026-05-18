@@ -64,6 +64,54 @@ def merge_audio_files(input_files: list, output_file: Path):
     return result.returncode == 0
 
 
+def normalize_loudness(input_path: Path, target_lufs: float):
+    """Normalize audio loudness to target LUFS using ffmpeg loudnorm (two-pass)."""
+    temp_path = input_path.with_suffix(".norm_tmp.mp3")
+    cmd_pass1 = [
+        "ffmpeg", "-y", "-i", str(input_path),
+        "-af", f"loudnorm=I={target_lufs}:TP=-1.5:LRA=11:print_format=json",
+        "-f", "null", "/dev/null"
+    ]
+    result = subprocess.run(cmd_pass1, capture_output=True, text=True)
+    if result.returncode != 0:
+        return False
+
+    measured = {}
+    for line in result.stderr.splitlines():
+        try:
+            import json
+            data = json.loads(line.strip())
+            measured = {k: float(v) for k, v in data.items()}
+            break
+        except (json.JSONDecodeError, ValueError):
+            continue
+
+    if not measured:
+        cmd_pass2 = [
+            "ffmpeg", "-y", "-i", str(input_path),
+            "-af", f"loudnorm=I={target_lufs}:TP=-1.5:LRA=11",
+            str(temp_path)
+        ]
+    else:
+        cmd_pass2 = [
+            "ffmpeg", "-y", "-i", str(input_path),
+            "-af", f"loudnorm=I={target_lufs}:TP=-1.5:LRA=11:"
+                   f"measured_I={measured['input_i']}:"
+                   f"measured_TP={measured['input_tp']}:"
+                   f"measured_LRA={measured['input_lra']}:"
+                   f"measured_thresh={measured['input_thresh']}:"
+                   f"linear=true:print_format=summary",
+            str(temp_path)
+        ]
+    result2 = subprocess.run(cmd_pass2, capture_output=True)
+    if result2.returncode != 0:
+        if temp_path.exists():
+            temp_path.unlink(missing_ok=True)
+        return False
+    temp_path.replace(input_path)
+    return True
+
+
 def main():
     ap = argparse.ArgumentParser(
         description="一键生成卡拉OK视频: MP3 + 歌词 → 双音轨 MKV",
@@ -111,6 +159,10 @@ def main():
                     help="tolrc VAD+ASR 缓存路径（默认: lrc/<歌名>.vad_asr.json）")
     ap.add_argument("--keep-temp", action="store_true",
                     help="保留中间文件")
+    ap.add_argument("--skip-normalize", action="store_true",
+                    help="跳过伴奏响度归一化")
+    ap.add_argument("--target-lufs", type=float, default=-14.0,
+                    help="伴奏响度归一化目标 LUFS (默认: -14)")
     ap.add_argument("--verbose", action="store_true",
                     help="tolrc 详细调试输出")
     args = ap.parse_args()
@@ -160,7 +212,7 @@ def main():
         # ═══════════════════════════════════════════
         if args.skip_separate:
             if vocal_sep_path.exists() and accomp_path.exists():
-                print(f"\n[1/3] ⏭  跳过分离 (已找到分离文件)")
+                print(f"\n[1/4] ⏭  跳过分离 (已找到分离文件)")
             else:
                 print(f"\n✗ --skip-separate 但找不到:")
                 print(f"   {vocal_sep_path}")
@@ -168,7 +220,7 @@ def main():
                 sys.exit(1)
         else:
             if vocal_sep_path.exists() and accomp_path.exists():
-                print(f"\n[1/3] ⏭  已存在分离文件，跳过分离")
+                print(f"\n[1/4] ⏭  已存在分离文件，跳过分离")
             else:
                 run_step(
                     ["audio-separator", str(input_path),
@@ -177,7 +229,7 @@ def main():
                      "--output_format", "MP3",
                      "--custom_output_names",
                      '{"Vocals": "vocals", "Instrumental": "no_vocals"}'],
-                    "Step 1/3: audio-separator 分离人声/伴奏"
+                    "Step 1/4: audio-separator 分离人声/伴奏"
                 )
 
             # Demucs-style models output multiple stems (Bass, Drums, Other)
@@ -207,7 +259,7 @@ def main():
         # Step 2: tolrc — forced alignment → LRC + JSON
         # ═══════════════════════════════════════════
         if args.no_tolrc:
-            print(f"\n[2/3] ⏭  跳过 tolrc")
+            print(f"\n[2/4] ⏭  跳过 tolrc")
             if not json_path.exists() and not lrc_path.exists():
                 print(f"  ⚠ 警告: 找不到 {lrc_path} 或 {json_path}，make_karaoke 可能会失败")
         else:
@@ -234,12 +286,27 @@ def main():
             if args.verbose:
                 tolrc_cmd.append("--verbose")
 
-            run_step(tolrc_cmd, "Step 2/3: tolrc 歌词对齐")
+            run_step(tolrc_cmd, "Step 2/4: tolrc 歌词对齐")
             print(f"  ✓ JSON → {json_path}")
             print(f"  ✓ LRC  → {lrc_path}")
 
         # ═══════════════════════════════════════════
-        # Step 3: make_karaoke — render video
+        # Step 3: loudness normalization for accompaniment
+        # ═══════════════════════════════════════════
+        if args.skip_normalize:
+            print(f"\n[3/4] ⏭  跳过伴奏响度归一化")
+        else:
+            print(f"\n{'─' * 50}")
+            print(f"  [Step 3/4: 伴奏响度归一化 → {args.target_lufs} LUFS]")
+            print(f"{'─' * 50}")
+            if normalize_loudness(accomp_path, args.target_lufs):
+                print(f"  ✓ 归一化完成: {accomp_path}")
+            else:
+                print(f"\n✗ 响度归一化失败")
+                sys.exit(1)
+
+        # ═══════════════════════════════════════════
+        # Step 4: make_karaoke — render video
         # ═══════════════════════════════════════════
         karaoke_cmd = [
             sys.executable, str(base_dir / "make_karaoke.py"),
@@ -265,7 +332,7 @@ def main():
         if args.keep_temp:
             karaoke_cmd.append("--keep-temp")
 
-        run_step(karaoke_cmd, "Step 3/3: make_karaoke 渲染视频")
+        run_step(karaoke_cmd, "Step 4/4: make_karaoke 渲染视频")
 
         # ── Done ──
         print(f"\n{'═' * 50}")
