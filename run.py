@@ -169,6 +169,8 @@ def main():
                     help="字幕字号")
     ap.add_argument("--resolution", default="1920x1080",
                     help="视频分辨率 (默认: 1920x1080)")
+    ap.add_argument("--background-offset", default=None,
+                    help="bg.mp4 偏移量。+N=前跳N秒, -N=推迟N秒(黑屏淡入)")
     ap.add_argument("--no-asr", action="store_true",
                     help="tolrc 禁用 ASR 引导对齐（标准单遍对齐）")
     ap.add_argument("--no-cache", action="store_true",
@@ -424,7 +426,10 @@ def main():
 
         bg_path = source_dir / "bg.mp4"
         if bg_path.exists():
-            karaoke_cmd.extend(["--background", str(bg_path)])
+            bg_arg = str(bg_path)
+            if args.background_offset:
+                bg_arg += "," + args.background_offset
+            karaoke_cmd.extend(["--background", bg_arg])
 
         run_step(karaoke_cmd, "Step 4/4: make_karaoke 渲染视频")
 

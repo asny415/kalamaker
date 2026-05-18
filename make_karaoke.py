@@ -359,26 +359,61 @@ def create_background(duration: float, out: str,
     ], check=True, capture_output=True)
 
 
+def parse_background_arg(arg: str) -> tuple[str, float]:
+    """Parse 'path' or 'path,+offset' or 'path,-offset'."""
+    if ',' in arg:
+        path, offset_str = arg.rsplit(',', 1)
+        return path.strip(), float(offset_str.strip())
+    return arg, 0.0
+
+
 def prepare_custom_background(bg_path: str, out: str, duration: float,
                                w: int = 1920, h: int = 1080,
-                               fps: int = 24, fade_sec: float = 2.0) -> None:
-    """Preprocess custom bg.mp4: fps→scale→pad→clip→fade out."""
+                               fps: int = 24, fade_sec: float = 2.0,
+                               offset: float = 0.0) -> None:
+    """
+    Preprocess custom bg.mp4: offset→fps→scale→pad→clip→fade.
+    
+    offset > 0: seek into bg.mp4 by offset seconds (skip beginning)
+    offset < 0: delay video by |offset| seconds (black lead-in, fade in)
+    """
     bg_dur = get_video_duration(bg_path)
+    ffmpeg_input_opts = []
 
-    vf_parts = [
-        f'fps={fps}',
-        f'scale=w={w}:h={h}:force_original_aspect_ratio=decrease',
-        f'pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black',
-    ]
-    if bg_dur < duration:
+    if offset > 0:
+        ffmpeg_input_opts.extend(['-ss', str(offset)])
+        bg_dur -= offset
+    elif offset < 0:
+        bg_dur += abs(offset)
+
+    vf_parts = [f'fps={fps}']
+
+    if offset < 0:
+        pad_start = abs(offset)
         vf_parts.append(
-            f'tpad=stop_mode=clone:stop_duration={duration - bg_dur}:stop_color=black'
+            f'tpad=start_mode=add:start_duration={pad_start}:start_color=black'
         )
+        vf_parts.append(f'fade=in:st={pad_start}:d={fade_sec}')
+
+    vf_parts.append(
+        f'scale=w={w}:h={h}:force_original_aspect_ratio=decrease'
+    )
+    vf_parts.append(
+        f'pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black'
+    )
+
+    if bg_dur < duration:
+        extra = duration - bg_dur
+        vf_parts.append(
+            f'tpad=stop_mode=clone:stop_duration={extra}:stop_color=black'
+        )
+
     fade_start = max(0, duration - fade_sec)
     vf_parts.append(f'fade=out:st={fade_start}:d={fade_sec}')
 
     subprocess.run([
-        'ffmpeg', '-y', '-i', bg_path,
+        'ffmpeg', '-y',
+        *ffmpeg_input_opts, '-i', bg_path,
         '-vf', ','.join(vf_parts),
         '-t', str(duration),
         '-c:v', 'libx264', '-preset', 'fast', '-crf', '16',
@@ -456,8 +491,10 @@ def main():
     ap.add_argument('--resolution', default='1920x1080',
                     help='Video resolution')
     ap.add_argument('--background', default=None,
-                    help='Custom background video (e.g. bg.mp4). '
-                         'Scaled to fit, black bars, trimmed to audio duration.')
+                    help='Custom background video. '
+                         'Append ,+N to seek forward N seconds (skip beginning). '
+                         'Append ,-N to delay N seconds (black lead-in + fade in). '
+                         'Example: "bg.mp4,+2.1" or "bg.mp4,-2.1"')
     ap.add_argument('--keep-temp', action='store_true',
                     help='Keep temporary files')
     args = ap.parse_args()
@@ -480,9 +517,11 @@ def main():
     if args.vocal and not os.path.exists(args.vocal):
         print(f"✗ Vocal not found: {args.vocal}")
         sys.exit(1)
-    if args.background and not os.path.exists(args.background):
-        print(f"✗ Background video not found: {args.background}")
-        sys.exit(1)
+    if args.background:
+        bg_src, _ = parse_background_arg(args.background)
+        if not os.path.exists(bg_src):
+            print(f"✗ Background video not found: {bg_src}")
+            sys.exit(1)
 
     tmp = tempfile.mkdtemp(prefix='karaoke_')
     try:
@@ -519,7 +558,8 @@ def main():
             print("[4/5] Background video …")
             bg = os.path.join(tmp, 'bg.mp4')
             if args.background:
-                prepare_custom_background(args.background, bg, dur, w, h)
+                bg_src, bg_offset = parse_background_arg(args.background)
+                prepare_custom_background(bg_src, bg, dur, w, h, offset=bg_offset)
             else:
                 create_background(dur, bg, w, h)
 
@@ -588,7 +628,8 @@ def main():
             print("[6/7] Background video …")
             bg = os.path.join(tmp, 'bg.mp4')
             if args.background:
-                prepare_custom_background(args.background, bg, dur, w, h)
+                bg_src, bg_offset = parse_background_arg(args.background)
+                prepare_custom_background(bg_src, bg, dur, w, h, offset=bg_offset)
             else:
                 create_background(dur, bg, w, h)
 
