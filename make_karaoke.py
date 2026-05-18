@@ -405,7 +405,7 @@ def prepare_custom_background(bg_path: str, out: str, duration: float,
     if bg_dur < duration:
         extra = duration - bg_dur
         vf_parts.append(
-            f'tpad=stop_mode=clone:stop_duration={extra}:stop_color=black'
+            f'tpad=stop_mode=clone:stop_duration={extra}'
         )
 
     fade_start = max(0, duration - fade_sec)
@@ -422,31 +422,35 @@ def prepare_custom_background(bg_path: str, out: str, duration: float,
     ], check=True, capture_output=True)
 
 
-def render(bg: str, accomp: str, ass: str, out: str,
+def render(bg: str, accomp: str, ass: str | None, out: str,
            vocal: str | None = None) -> None:
     """
     Render MKV with 1 or 2 audio tracks.
 
     - Track 1 (default): accompaniment only → "伴唱"
     - Track 2 (optional): original vocal → "原唱"
+    - If ass is None, no subtitle overlay is applied.
     """
     if vocal is None:
-        subprocess.run([
-            'ffmpeg', '-y', '-i', bg, '-i', accomp,
-            '-vf', f'ass={ass}',
+        cmd = ['ffmpeg', '-y', '-i', bg, '-i', accomp]
+        if ass:
+            cmd.extend(['-vf', f'ass={ass}'])
+        cmd.extend([
             '-c:v', 'libx264', '-preset', 'medium', '-crf', '17',
             '-c:a', 'aac', '-b:a', '320k',
             '-shortest', '-map', '0:v:0', '-map', '1:a:0',
             '-metadata:s:a:0', 'title=伴唱',
             out,
-        ], check=True)
+        ])
+        subprocess.run(cmd, check=True)
     else:
-        subprocess.run([
-            'ffmpeg', '-y',
-            '-i', bg,
-            '-i', accomp,
-            '-i', vocal,
-            '-vf', f'ass={ass}',
+        cmd = ['ffmpeg', '-y',
+               '-i', bg,
+               '-i', accomp,
+               '-i', vocal]
+        if ass:
+            cmd.extend(['-vf', f'ass={ass}'])
+        cmd.extend([
             '-c:v', 'libx264', '-preset', 'medium', '-crf', '17',
             '-c:a:0', 'aac', '-b:a:0', '320k',
             '-c:a:1', 'aac', '-b:a:1', '320k',
@@ -456,7 +460,8 @@ def render(bg: str, accomp: str, ass: str, out: str,
             '-metadata:s:a:0', 'title=伴唱',
             '-metadata:s:a:1', 'title=原唱',
             out,
-        ], check=True)
+        ])
+        subprocess.run(cmd, check=True)
 
 
 # ═══════════════════════════════════════════════════════════
@@ -499,9 +504,7 @@ def main():
                     help='Keep temporary files')
     args = ap.parse_args()
 
-    if not args.json and not args.lrc:
-        print("✗ 必须提供 --json 或 --lrc")
-        sys.exit(1)
+    skip_subtitles = not args.json and not args.lrc
 
     try:
         w_str, h_str = args.resolution.split('x')
@@ -525,7 +528,30 @@ def main():
 
     tmp = tempfile.mkdtemp(prefix='karaoke_')
     try:
-        if args.json:
+        if skip_subtitles:
+            print("[1/3] 无歌词文件，跳过字幕制作")
+
+            print("[2/3] Computing audio duration …")
+            dur_accomp = get_duration(args.accomp)
+            dur = dur_accomp
+            if args.vocal:
+                dur_vocal = get_duration(args.vocal)
+                dur = max(dur_accomp, dur_vocal)
+                print(f"       accomp {dur_accomp:.1f}s, vocal {dur_vocal:.1f}s → video {dur:.1f}s")
+            else:
+                print(f"       {dur:.1f}s")
+
+            print("[3/3] Background video & render …")
+            bg = os.path.join(tmp, 'bg.mp4')
+            if args.background:
+                bg_src, bg_offset = parse_background_arg(args.background)
+                prepare_custom_background(bg_src, bg, dur, w, h, offset=bg_offset)
+            else:
+                create_background(dur, bg, w, h)
+
+            render(bg, args.accomp, None, args.output, vocal=args.vocal)
+
+        elif args.json:
             # ═══════════════ STRUCTURED MODE ═══════════════
             if not os.path.exists(args.json):
                 print(f"✗ JSON not found: {args.json}")

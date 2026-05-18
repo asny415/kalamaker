@@ -204,10 +204,13 @@ def main():
         sys.exit(1)
 
     lyrics_file = args.lyrics_file or str(source_dir / "lyric.txt")
-    if not args.no_tolrc and not Path(lyrics_file).exists():
-        print(f"✗ 找不到歌词文件: {lyrics_file}")
-        print(f"  请将歌词放入 {source_dir / 'lyric.txt'} 或使用 --no-tolrc")
-        sys.exit(1)
+    if not Path(lyrics_file).exists():
+        if args.no_tolrc:
+            pass
+        else:
+            print(f"⚠ 未找到歌词文件: {lyrics_file}，将跳过字幕制作")
+            args.no_tolrc = True
+            lyrics_file = None
 
     # ── Compute paths ──
     cache_dir = base_dir / "cache" / song_name
@@ -418,8 +421,7 @@ def main():
         elif lrc_path.exists():
             karaoke_cmd.extend(["--lrc", str(lrc_path)])
         else:
-            print("✗ 未找到 LRC/JSON 文件，无法渲染视频")
-            sys.exit(1)
+            print("  ℹ 未找到 LRC/JSON 文件，将跳过字幕")
 
         if args.keep_temp:
             karaoke_cmd.append("--keep-temp")
