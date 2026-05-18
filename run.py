@@ -31,6 +31,7 @@ from pathlib import Path
 
 
 SEPARATOR_MODEL = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
+KARAOKE_MODEL = "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt"
 FORCED_ALIGNER_MODEL = "/home/wwq/develope/jetson-containers/data/models/Qwen3-ForcedAligner-0.6B"
 
 
@@ -137,6 +138,10 @@ def main():
                     help="歌词语言 (默认: Chinese)")
     ap.add_argument("--separator-model", default=SEPARATOR_MODEL,
                     help=f"audio-separator 模型文件名 (默认: {SEPARATOR_MODEL})")
+    ap.add_argument("--skip-karaoke-sep", action="store_true",
+                    help="跳过第二阶段卡拉OK分离（退回单阶段分离）")
+    ap.add_argument("--karaoke-model", default=KARAOKE_MODEL,
+                    help=f"第二阶段卡拉OK分离模型 (默认: {KARAOKE_MODEL})")
     ap.add_argument("--aligner-model", default=FORCED_ALIGNER_MODEL,
                     help="Qwen3ForcedAligner 模型路径")
     ap.add_argument("--device", default="cuda:0",
@@ -182,8 +187,19 @@ def main():
     base_dir = Path(__file__).resolve().parent
 
     sep_out_dir = base_dir / "separated" / song_name
-    vocal_sep_path = sep_out_dir / "vocals.mp3"
-    accomp_path = sep_out_dir / "no_vocals.mp3"
+
+    # Two-stage separation intermediate files
+    raw_vocals_path = sep_out_dir / "raw_vocals.mp3"          # Step 1a: BS-RoFormer Vocals
+    raw_instrumental_path = sep_out_dir / "raw_instrumental.mp3"  # Step 1a: BS-RoFormer Instrumental
+    lead_vocals_path = sep_out_dir / "lead_vocals.mp3"        # Step 1b: Karaoke model Vocals (主唱)
+    harmony_path = sep_out_dir / "harmony.mp3"                # Step 1b: Karaoke model Instrumental (和声)
+
+    # Final outputs
+    accomp_path = sep_out_dir / "no_vocals.mp3"               # 最终伴奏: 纯乐器 + 和声
+    if args.skip_karaoke_sep:
+        vocal_sep_path = raw_vocals_path
+    else:
+        vocal_sep_path = lead_vocals_path
 
     # Generated files go into organised subdirectories
     lrc_dir = base_dir / "lrc"
@@ -208,7 +224,7 @@ def main():
 
     try:
         # ═══════════════════════════════════════════
-        # Step 1: audio-separator
+        # Step 1: 两阶段套娃分离
         # ═══════════════════════════════════════════
         if args.skip_separate:
             if vocal_sep_path.exists() and accomp_path.exists():
@@ -222,36 +238,89 @@ def main():
             if vocal_sep_path.exists() and accomp_path.exists():
                 print(f"\n[1/4] ⏭  已存在分离文件，跳过分离")
             else:
-                run_step(
-                    ["audio-separator", str(input_path),
-                     "--model_filename", args.separator_model,
-                     "--output_dir", str(sep_out_dir),
-                     "--output_format", "MP3",
-                     "--custom_output_names",
-                     '{"Vocals": "vocals", "Instrumental": "no_vocals"}'],
-                    "Step 1/4: audio-separator 分离人声/伴奏"
-                )
+                # ── Step 1a: BS-RoFormer 纯人声/纯乐器 ──
+                if raw_vocals_path.exists() and raw_instrumental_path.exists():
+                    print(f"\n[1a/4] ⏭  已存在 BS-RoFormer 分离文件")
+                else:
+                    run_step(
+                        ["audio-separator", str(input_path),
+                         "--model_filename", args.separator_model,
+                         "--output_dir", str(sep_out_dir),
+                         "--output_format", "MP3",
+                         "--custom_output_names",
+                         '{"Vocals": "raw_vocals", "Instrumental": "raw_instrumental"}'],
+                        "Step 1a/4: BS-RoFormer 分离纯人声/纯乐器"
+                    )
 
-            # Demucs-style models output multiple stems (Bass, Drums, Other)
-            # instead of a single Instrumental -> merge non-vocal stems
-            if vocal_sep_path.exists() and not accomp_path.exists():
-                other_stems = sorted(
-                    f for f in sep_out_dir.glob("*.mp3")
-                    if f.name != vocal_sep_path.name
-                )
-                if other_stems:
-                    print(f"  检测到多轨分离输出 (非单一伴奏轨)，合并 {len(other_stems)} 轨 → no_vocals.mp3")
-                    if merge_audio_files(other_stems, accomp_path):
-                        print(f"  ✓ 合并完成: {accomp_path}")
+                # Demucs-style multi-stem fallback for BS-RoFormer
+                if raw_vocals_path.exists() and not raw_instrumental_path.exists():
+                    other_stems = sorted(
+                        f for f in sep_out_dir.glob("*.mp3")
+                        if f.name != raw_vocals_path.name
+                    )
+                    if other_stems:
+                        print(f"  检测到多轨分离输出，合并 {len(other_stems)} 轨 → raw_instrumental.mp3")
+                        if not merge_audio_files(other_stems, raw_instrumental_path):
+                            print(f"\n✗ 合并纯乐器轨失败")
+                            sys.exit(1)
+
+                if not raw_vocals_path.exists() or not raw_instrumental_path.exists():
+                    print(f"\n✗ BS-RoFormer 分离输出缺失")
+                    sys.exit(1)
+                print(f"  ✓ raw_vocals → {raw_vocals_path}")
+                print(f"  ✓ raw_instrumental → {raw_instrumental_path}")
+
+                if args.skip_karaoke_sep:
+                    # Single-stage mode: use raw instrumental directly as accompaniment
+                    shutil.copy2(raw_instrumental_path, accomp_path)
+                    print(f"  ✓ accomp → {accomp_path}")
+                else:
+                    # ── Step 1b: Karaoke 模型从纯人声分离主唱/和声 ──
+                    if lead_vocals_path.exists() and harmony_path.exists():
+                        print(f"\n[1b/4] ⏭  已存在 Karaoke 分离文件")
                     else:
-                        print(f"\n✗ 合并伴奏轨失败")
-                        sys.exit(1)
+                        run_step(
+                            ["audio-separator", str(raw_vocals_path),
+                             "--model_filename", args.karaoke_model,
+                             "--output_dir", str(sep_out_dir),
+                             "--output_format", "MP3",
+                             "--custom_output_names",
+                             '{"Vocals": "lead_vocals", "Instrumental": "harmony"}'],
+                            "Step 1b/4: Karaoke 模型分离主唱/和声"
+                        )
 
-            if not vocal_sep_path.exists() or not accomp_path.exists():
-                print(f"\n✗ 分离输出文件缺失")
-                print(f"   期望: {vocal_sep_path}")
-                print(f"   期望: {accomp_path}")
-                sys.exit(1)
+                    # Demucs-style multi-stem fallback for Karaoke model
+                    if lead_vocals_path.exists() and not harmony_path.exists():
+                        known = {raw_vocals_path.name, raw_instrumental_path.name, lead_vocals_path.name}
+                        other_stems = sorted(
+                            f for f in sep_out_dir.glob("*.mp3")
+                            if f.name not in known
+                        )
+                        if other_stems:
+                            print(f"  检测到多轨分离输出，合并 {len(other_stems)} 轨 → harmony.mp3")
+                            if not merge_audio_files(other_stems, harmony_path):
+                                print(f"\n✗ 合并和声轨失败")
+                                sys.exit(1)
+
+                    if not lead_vocals_path.exists() or not harmony_path.exists():
+                        print(f"\n✗ Karaoke 分离输出缺失")
+                        sys.exit(1)
+                    print(f"  ✓ lead_vocals → {lead_vocals_path}")
+                    print(f"  ✓ harmony → {harmony_path}")
+
+                    # ── Step 1c: 纯乐器 + 和声 → 最终伴奏 ──
+                    if accomp_path.exists():
+                        print(f"\n[1c/4] ⏭  已存在最终伴奏文件")
+                    else:
+                        print(f"\n{'─' * 50}")
+                        print(f"  [Step 1c/4: 合并纯乐器 + 和声 → 伴奏]")
+                        print(f"{'─' * 50}")
+                        if merge_audio_files([raw_instrumental_path, harmony_path], accomp_path):
+                            print(f"  ✓ accomp → {accomp_path}")
+                        else:
+                            print(f"\n✗ 合并最终伴奏失败")
+                            sys.exit(1)
+
             print(f"  ✓ vocals → {vocal_sep_path}")
             print(f"  ✓ accomp → {accomp_path}")
 
@@ -333,6 +402,13 @@ def main():
             karaoke_cmd.append("--keep-temp")
 
         run_step(karaoke_cmd, "Step 4/4: make_karaoke 渲染视频")
+
+        # ── Cleanup intermediate files ──
+        if not args.keep_temp:
+            for p in [raw_vocals_path, raw_instrumental_path, harmony_path]:
+                if p.exists() and p != vocal_sep_path:
+                    p.unlink()
+                    print(f"  清理中间文件: {p.name}")
 
         # ── Done ──
         print(f"\n{'═' * 50}")
