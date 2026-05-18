@@ -422,6 +422,10 @@ def main():
         if args.keep_temp:
             karaoke_cmd.append("--keep-temp")
 
+        bg_path = source_dir / "bg.mp4"
+        if bg_path.exists():
+            karaoke_cmd.extend(["--background", str(bg_path)])
+
         run_step(karaoke_cmd, "Step 4/4: make_karaoke 渲染视频")
 
         # ── Cleanup intermediate files ──

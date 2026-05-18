@@ -139,6 +139,11 @@ def get_duration(audio_path: str) -> float:
     return float(result.stdout.strip())
 
 
+def get_video_duration(video_path: str) -> float:
+    """Get video duration in seconds using ffprobe (alias for get_duration)."""
+    return get_duration(video_path)
+
+
 # ═══════════════════════════════════════════════════════════
 #  ASS Subtitle Generation
 # ═══════════════════════════════════════════════════════════
@@ -354,6 +359,34 @@ def create_background(duration: float, out: str,
     ], check=True, capture_output=True)
 
 
+def prepare_custom_background(bg_path: str, out: str, duration: float,
+                               w: int = 1920, h: int = 1080,
+                               fps: int = 24, fade_sec: float = 2.0) -> None:
+    """Preprocess custom bg.mp4: fps→scale→pad→clip→fade out."""
+    bg_dur = get_video_duration(bg_path)
+
+    vf_parts = [
+        f'fps={fps}',
+        f'scale=w={w}:h={h}:force_original_aspect_ratio=decrease',
+        f'pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black',
+    ]
+    if bg_dur < duration:
+        vf_parts.append(
+            f'tpad=stop_mode=clone:stop_duration={duration - bg_dur}:stop_color=black'
+        )
+    fade_start = max(0, duration - fade_sec)
+    vf_parts.append(f'fade=out:st={fade_start}:d={fade_sec}')
+
+    subprocess.run([
+        'ffmpeg', '-y', '-i', bg_path,
+        '-vf', ','.join(vf_parts),
+        '-t', str(duration),
+        '-c:v', 'libx264', '-preset', 'fast', '-crf', '16',
+        '-pix_fmt', 'yuv420p', '-an',
+        out,
+    ], check=True, capture_output=True)
+
+
 def render(bg: str, accomp: str, ass: str, out: str,
            vocal: str | None = None) -> None:
     """
@@ -422,6 +455,9 @@ def main():
                     help='[LRC mode] Min gap (s) between lines to form a paragraph')
     ap.add_argument('--resolution', default='1920x1080',
                     help='Video resolution')
+    ap.add_argument('--background', default=None,
+                    help='Custom background video (e.g. bg.mp4). '
+                         'Scaled to fit, black bars, trimmed to audio duration.')
     ap.add_argument('--keep-temp', action='store_true',
                     help='Keep temporary files')
     args = ap.parse_args()
@@ -443,6 +479,9 @@ def main():
         sys.exit(1)
     if args.vocal and not os.path.exists(args.vocal):
         print(f"✗ Vocal not found: {args.vocal}")
+        sys.exit(1)
+    if args.background and not os.path.exists(args.background):
+        print(f"✗ Background video not found: {args.background}")
         sys.exit(1)
 
     tmp = tempfile.mkdtemp(prefix='karaoke_')
@@ -479,7 +518,10 @@ def main():
 
             print("[4/5] Background video …")
             bg = os.path.join(tmp, 'bg.mp4')
-            create_background(dur, bg, w, h)
+            if args.background:
+                prepare_custom_background(args.background, bg, dur, w, h)
+            else:
+                create_background(dur, bg, w, h)
 
             print("[5/5] Rendering → MKV …")
             render(bg, args.accomp, ass, args.output, vocal=args.vocal)
@@ -545,7 +587,10 @@ def main():
 
             print("[6/7] Background video …")
             bg = os.path.join(tmp, 'bg.mp4')
-            create_background(dur, bg, w, h)
+            if args.background:
+                prepare_custom_background(args.background, bg, dur, w, h)
+            else:
+                create_background(dur, bg, w, h)
 
             print("[7/7] Rendering → MKV …")
             render(bg, audio, ass, args.output, vocal=vocal_for_render)
