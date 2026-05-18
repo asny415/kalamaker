@@ -71,7 +71,7 @@ def _get_silero_vad():
 def vad_detect(audio: np.ndarray, sr: int,
                threshold: float = 0.5,
                min_speech_duration_ms: int = 500,
-               min_silence_duration_ms: int = 1000,
+               min_silence_duration_ms: int = 500,
                speech_pad_ms: int = 100):
     """
     Detect speech segments via silero-vad.
@@ -119,7 +119,7 @@ class VADTracker:
                  segments: list = None,
                  threshold: float = 0.5,
                  min_speech_duration_ms: int = 500,
-                 min_silence_duration_ms: int = 1000,
+                 min_silence_duration_ms: int = 500,
                  speech_pad_ms: int = 100):
         self.sr = sr
         self.original_duration = len(audio) / sr
