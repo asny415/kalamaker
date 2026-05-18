@@ -185,6 +185,8 @@ def main():
                     help="伴奏响度归一化目标 LUFS (默认: -14)")
     ap.add_argument("--verbose", action="store_true",
                     help="tolrc 详细调试输出")
+    ap.add_argument("--min-silence", type=float, default=0.5,
+                    help="VAD 最小静音时长(秒) (默认: 0.5)")
     args = ap.parse_args()
 
     # ── Validate inputs ──
@@ -380,6 +382,7 @@ def main():
                 tolrc_cmd.extend(["--cache", args.asr_cache])
             if args.verbose:
                 tolrc_cmd.append("--verbose")
+            tolrc_cmd.extend(["--min-silence", str(args.min_silence)])
 
             run_step(tolrc_cmd, "Step 2/4: tolrc 歌词对齐")
             print(f"  ✓ JSON → {json_path}")

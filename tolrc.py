@@ -578,14 +578,21 @@ def save_aligned_cache(structured, cache_path: str):
     print(f"[tolrc] 对齐缓存 → {cache_path}")
 
 
-def save_segment_cache(matches, segments, sections, sr, total_dur, cache_path: str):
+def save_segment_cache(matches, discarded, line_assembly, segments, sections,
+                       sr, total_dur, cache_path: str):
     """Save pre-alignment segmentation data (VAD boundaries + matched lyrics).
+
+    Includes all ASR segments and all lyrics lines:
+    - Unmatched ASR segments have empty "lines"
+    - Unmatched lyrics are attached to the nearest matched segment
 
     Users can edit 'start'/'end' in this file to correct segment boundaries,
     then re-run to get better forced-alignment results without editing per-character
     timestamps.
     """
     seg_records = []
+
+    # ── Matched segments ──
     for seg_indices, matched_indices, _conf in matches:
         first_seg = seg_indices[0]
         last_seg = seg_indices[-1]
@@ -601,12 +608,65 @@ def save_segment_cache(matches, segments, sections, sr, total_dur, cache_path: s
             })
 
         seg_records.append({
-            "vad_indices": [int(i) for i in seg_indices],
             "start": round(seg_start, 3),
             "end": round(seg_end, 3),
-            "line_count": len(matched_indices),
             "lines": lines,
         })
+
+    # ── Unmatched ASR segments (discarded) → empty lines ──
+    for seg_idx, _text in discarded:
+        seg_start, seg_end = segments[seg_idx]
+        seg_records.append({
+            "start": round(seg_start, 3),
+            "end": round(seg_end, 3),
+            "lines": [],
+        })
+
+    # ── Unmatched lyrics → attach to nearest matched segment ──
+    matched_keys = set(line_assembly.keys())
+    # Build reverse map: matched (si, li) → seg_record index
+    key_to_seg_idx = {}
+    for idx, rec in enumerate(seg_records):
+        for line_info in rec["lines"]:
+            key_to_seg_idx[(line_info["section"], line_info["line"])] = idx
+
+    if key_to_seg_idx:
+        # Build flat ordered list of all lyrics line keys
+        flat_keys = []
+        for si in range(len(sections)):
+            for li in range(len(sections[si])):
+                flat_keys.append((si, li))
+        key_to_flat = {k: i for i, k in enumerate(flat_keys)}
+
+        for si in range(len(sections)):
+            for li in range(len(sections[si])):
+                key = (si, li)
+                if key in matched_keys:
+                    continue
+                # Find nearest matched line by flat-index distance
+                key_idx = key_to_flat.get(key)
+                if key_idx is None:
+                    continue
+                best_dist = float('inf')
+                best_matched_key = None
+                for mkey in matched_keys:
+                    mi = key_to_flat.get(mkey)
+                    if mi is None:
+                        continue
+                    dist = abs(mi - key_idx)
+                    if dist < best_dist:
+                        best_dist = dist
+                        best_matched_key = mkey
+                if best_matched_key and best_matched_key in key_to_seg_idx:
+                    seg_idx = key_to_seg_idx[best_matched_key]
+                    seg_records[seg_idx]["lines"].append({
+                        "section": int(si),
+                        "line": int(li),
+                        "text": sections[si][li],
+                    })
+
+    # ── Sort segment records by start time (mixed matched + discarded) ──
+    seg_records.sort(key=lambda r: r["start"])
 
     data = {
         "audio_duration_s": round(total_dur, 3),
@@ -1001,7 +1061,8 @@ def align_with_asr_guidance(align_model, asr_model, audio, sr,
                              sections, flat_clean, flat_raw, offsets,
                              language, verbose=False,
                              vad_asr_cache_path=None,
-                             segment_cache_path=None):
+                             segment_cache_path=None,
+                             min_silence_duration_ms: int = 500):
     """
     VAD → ASR per segment → match to lyrics → forced align per segment.
 
@@ -1048,7 +1109,8 @@ def align_with_asr_guidance(align_model, asr_model, audio, sr,
 
     if not cache_loaded:
         # ── Step 1: VAD ──
-        vad_tracker = VADTracker(audio, sr)
+        vad_tracker = VADTracker(audio, sr,
+                                 min_silence_duration_ms=min_silence_duration_ms)
         vad_tracker.print_summary()
         segments = vad_tracker.segments
 
@@ -1090,8 +1152,9 @@ def align_with_asr_guidance(align_model, asr_model, audio, sr,
           f"{sum(len(m[1]) for m in matches)} 行歌词)")
 
     # ── Save segmentation cache (pre-alignment) ──
-    if segment_cache_path and matches:
-        save_segment_cache(matches, segments, sections, sr, total_dur,
+    if segment_cache_path:
+        save_segment_cache(matches, discarded, line_assembly, segments,
+                           sections, sr, total_dur,
                            segment_cache_path)
 
     # ── Verbose: assembly summary ──
@@ -1177,6 +1240,8 @@ def main():
                     help="Disable VAD+ASR caching")
     ap.add_argument("--force", action="store_true",
                     help="Force re-alignment, ignore existing aligned cache")
+    ap.add_argument("--min-silence", type=float, default=0.5,
+                    help="VAD 最小静音时长(秒) (默认: 0.5)")
     args = ap.parse_args()
 
     # ── Resolve lyrics ──
@@ -1253,7 +1318,8 @@ def main():
             sections, lyrics_for_aligner, lyrics_raw, offsets,
             args.language, verbose=args.verbose,
             vad_asr_cache_path=cache_path,
-            segment_cache_path=(segment_cache_path if use_structure and not args.force else None))
+            segment_cache_path=(segment_cache_path if use_structure and not args.force else None),
+            min_silence_duration_ms=int(args.min_silence * 1000))
 
         del asr_model
         torch.cuda.empty_cache()
