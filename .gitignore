@@ -3,7 +3,7 @@
 *.lrc
 *.json
 *.flac
-lyrics/
-separated/
+cache/
+sources/
 __pycache__/
 mkvs/

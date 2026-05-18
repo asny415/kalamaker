@@ -1,25 +1,28 @@
 #!/usr/bin/env python3
 """
-Karaoke Video Pipeline — one command from MP3 + lyrics file → dual-audio MKV.
+Karaoke Video Pipeline — one command from song name → dual-audio MKV.
+
+Input:  sources/<song>/song.{mp3,wav,flac,...} + sources/<song>/lyric.txt
+Cache:  cache/<song>/ (intermediate files)
+Output: mkvs/<song>.mkv
 
 Steps:
-  1. audio-separator: separate vocals / accompaniment from original MP3
+  1. audio-separator: separate vocals / accompaniment from original audio
   2. tolrc:  forced alignment → LRC + structured JSON (respects lyrics structure)
   3. make_karaoke: render MKV with dual audio tracks (伴唱 + 原唱)
 
 Audio tracks in output MKV:
   - Track 1 (default): Accompaniment only (no_vocals.mp3 from audio-separator)
-  - Track 2:           Original full mix (the input MP3)
+  - Track 2:           Original full mix (the input audio)
 
 Usage:
-    python3 run.py 思念观世音.mp3 --lyrics-file lyrics/midian.txt \
-        --title "米店" --artist "张玮玮"
+    python3 run.py 米店 --title "米店" --artist "张玮玮"
 
     # Skip separation if already separated
-    python3 run.py song.mp3 --lyrics-file lyrics/song.txt --skip-separate
+    python3 run.py 米店 --skip-separate
 
     # Without lyrics (just separate → video, using existing LRC/JSON)
-    python3 run.py song.mp3 --no-tolrc
+    python3 run.py 米店 --no-tolrc
 """
 
 import argparse
@@ -33,6 +36,17 @@ from pathlib import Path
 SEPARATOR_MODEL = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
 KARAOKE_MODEL = "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt"
 FORCED_ALIGNER_MODEL = "/home/wwq/develope/jetson-containers/data/models/Qwen3-ForcedAligner-0.6B"
+
+AUDIO_EXTENSIONS = ('.mp3', '.wav', '.flac', '.m4a', '.ogg', '.opus', '.aac', '.wma')
+
+
+def find_audio_file(source_dir: Path) -> Path | None:
+    """Find song.{ext} in source_dir, return first match or None."""
+    for ext in AUDIO_EXTENSIONS:
+        candidate = source_dir / f"song{ext}"
+        if candidate.exists():
+            return candidate
+    return None
 
 
 def run_step(cmd: list, desc: str, check: bool = True):
@@ -119,15 +133,14 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 示例:
-  python3 run.py 思念观世音.mp3 --lyrics-file lyrics/midian.txt \\
-      --title "米店" --artist "张玮玮"
-  python3 run.py song.mp3 --lyrics-file lyrics/song.txt --skip-separate
-  python3 run.py song.mp3 --lyrics-file lyrics/song.txt --output my_karaoke.mkv
+  python3 run.py 米店 --title "米店" --artist "张玮玮"
+  python3 run.py 米店 --skip-separate
+  python3 run.py 米店 --output my_karaoke.mkv
         """,
     )
-    ap.add_argument("input", help="原始 MP3 文件路径")
+    ap.add_argument("song", help="歌曲名 (对应 sources/<歌曲名>/ 目录)")
     ap.add_argument("--lyrics-file", default=None,
-                    help="歌词文本文件路径（按行分句，空行分段）")
+                    help="歌词文本文件路径 (默认: sources/<歌曲名>/lyric.txt)")
     ap.add_argument("--output", default=None,
                     help="输出视频路径（默认: <歌名>.mkv）")
     ap.add_argument("--title", default="",
@@ -161,7 +174,7 @@ def main():
     ap.add_argument("--no-cache", action="store_true",
                     help="tolrc 禁用 VAD+ASR 缓存")
     ap.add_argument("--asr-cache", default=None,
-                    help="tolrc VAD+ASR 缓存路径（默认: lrc/<歌名>.vad_asr.json）")
+                    help="tolrc VAD+ASR 缓存路径 (默认: cache/<歌名>/<歌名>.vad_asr.json)")
     ap.add_argument("--keep-temp", action="store_true",
                     help="保留中间文件")
     ap.add_argument("--skip-normalize", action="store_true",
@@ -173,49 +186,57 @@ def main():
     args = ap.parse_args()
 
     # ── Validate inputs ──
-    if not os.path.exists(args.input):
-        print(f"✗ 找不到文件: {args.input}")
+    base_dir = Path(__file__).resolve().parent
+    song_name = args.song
+    source_dir = base_dir / "sources" / song_name
+
+    if not source_dir.is_dir():
+        print(f"✗ 找不到歌曲目录: {source_dir}")
+        print(f"  请创建 sources/{song_name}/ 并放入 song.mp3 和 lyric.txt")
         sys.exit(1)
 
-    if not args.no_tolrc and not args.lyrics_file:
-        print("✗ 必须提供 --lyrics-file 或使用 --no-tolrc")
+    input_path = find_audio_file(source_dir)
+    if input_path is None:
+        print(f"✗ 在 {source_dir} 中找不到音频文件")
+        print(f"  支持格式: {', '.join(AUDIO_EXTENSIONS)}")
+        sys.exit(1)
+
+    lyrics_file = args.lyrics_file or str(source_dir / "lyric.txt")
+    if not args.no_tolrc and not Path(lyrics_file).exists():
+        print(f"✗ 找不到歌词文件: {lyrics_file}")
+        print(f"  请将歌词放入 {source_dir / 'lyric.txt'} 或使用 --no-tolrc")
         sys.exit(1)
 
     # ── Compute paths ──
-    input_path = Path(args.input).resolve()
-    song_name = input_path.stem
-    base_dir = Path(__file__).resolve().parent
-
-    sep_out_dir = base_dir / "separated" / song_name
+    cache_dir = base_dir / "cache" / song_name
+    cache_dir.mkdir(parents=True, exist_ok=True)
 
     # Two-stage separation intermediate files
-    raw_vocals_path = sep_out_dir / "raw_vocals.mp3"          # Step 1a: BS-RoFormer Vocals
-    raw_instrumental_path = sep_out_dir / "raw_instrumental.mp3"  # Step 1a: BS-RoFormer Instrumental
-    lead_vocals_path = sep_out_dir / "lead_vocals.mp3"        # Step 1b: Karaoke model Vocals (主唱)
-    harmony_path = sep_out_dir / "harmony.mp3"                # Step 1b: Karaoke model Instrumental (和声)
+    raw_vocals_path = cache_dir / "raw_vocals.mp3"
+    raw_instrumental_path = cache_dir / "raw_instrumental.mp3"
+    lead_vocals_path = cache_dir / "lead_vocals.mp3"
+    harmony_path = cache_dir / "harmony.mp3"
 
     # Final outputs
-    accomp_path = sep_out_dir / "no_vocals.mp3"               # 最终伴奏: 纯乐器 + 和声
+    accomp_path = cache_dir / "no_vocals.mp3"
     if args.skip_karaoke_sep:
         vocal_sep_path = raw_vocals_path
     else:
         vocal_sep_path = lead_vocals_path
 
-    # Generated files go into organised subdirectories
-    lrc_dir = base_dir / "lrc"
     mkv_dir = base_dir / "mkvs"
-    lrc_dir.mkdir(parents=True, exist_ok=True)
     mkv_dir.mkdir(parents=True, exist_ok=True)
 
-    json_path = lrc_dir / f"{song_name}.karaoke.json"
-    lrc_path  = lrc_dir / f"{song_name}.lrc"
+    json_path = cache_dir / f"{song_name}.karaoke.json"
+    lrc_path  = cache_dir / f"{song_name}.lrc"
     output_path = Path(args.output) if args.output else (mkv_dir / f"{song_name}.mkv")
 
     print("╔══════════════════════════════════════╗")
     print("║      Karaoke Video Pipeline          ║")
     print("╠══════════════════════════════════════╣")
-    print(f"║  输入:  {input_path.name}")
-    print(f"║  歌名:  {args.title or song_name}")
+    print(f"║  歌曲:  {song_name}")
+    print(f"║  输入:  {input_path}")
+    print(f"║  标题:  {args.title or song_name}")
     print(f"║  歌手:  {args.artist or '(未指定)'}")
     if args.lyrics_file:
         print(f"║  歌词:  {args.lyrics_file}")
@@ -245,7 +266,7 @@ def main():
                     run_step(
                         ["audio-separator", str(input_path),
                          "--model_filename", args.separator_model,
-                         "--output_dir", str(sep_out_dir),
+                         "--output_dir", str(cache_dir),
                          "--output_format", "MP3",
                          "--custom_output_names",
                          '{"Vocals": "raw_vocals", "Instrumental": "raw_instrumental"}'],
@@ -255,7 +276,7 @@ def main():
                 # Demucs-style multi-stem fallback for BS-RoFormer
                 if raw_vocals_path.exists() and not raw_instrumental_path.exists():
                     other_stems = sorted(
-                        f for f in sep_out_dir.glob("*.mp3")
+                        f for f in cache_dir.glob("*.mp3")
                         if f.name != raw_vocals_path.name
                     )
                     if other_stems:
@@ -282,7 +303,7 @@ def main():
                         run_step(
                             ["audio-separator", str(raw_vocals_path),
                              "--model_filename", args.karaoke_model,
-                             "--output_dir", str(sep_out_dir),
+                             "--output_dir", str(cache_dir),
                              "--output_format", "MP3",
                              "--custom_output_names",
                              '{"Vocals": "lead_vocals", "Instrumental": "harmony"}'],
@@ -293,7 +314,7 @@ def main():
                     if lead_vocals_path.exists() and not harmony_path.exists():
                         known = {raw_vocals_path.name, raw_instrumental_path.name, lead_vocals_path.name}
                         other_stems = sorted(
-                            f for f in sep_out_dir.glob("*.mp3")
+                            f for f in cache_dir.glob("*.mp3")
                             if f.name not in known
                         )
                         if other_stems:
@@ -335,7 +356,7 @@ def main():
             tolrc_cmd = [
                 sys.executable, str(base_dir / "tolrc.py"),
                 "--audio", str(vocal_sep_path),
-                "--lyrics-file", args.lyrics_file,
+                "--lyrics-file", lyrics_file,
                 "--output", str(lrc_path),
                 "--json-output", str(json_path),
                 "--language", args.language,
