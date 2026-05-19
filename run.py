@@ -187,6 +187,8 @@ def main():
                     help="tolrc 详细调试输出")
     ap.add_argument("--min-silence", type=float, default=0.5,
                     help="VAD 最小静音时长(秒) (默认: 0.5)")
+    ap.add_argument("--crf", type=int, default=23,
+                    help="视频质量 CRF (0=无损, 23=默认, 28=更小体积) (默认: 23)")
     args = ap.parse_args()
 
     # ── Validate inputs ──
@@ -416,6 +418,7 @@ def main():
             "--font", args.font,
             "--font-size", str(args.font_size),
             "--resolution", args.resolution,
+            "--crf", str(args.crf),
         ]
 
         # Prefer JSON (structured) if exists, fallback to LRC

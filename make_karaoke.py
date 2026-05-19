@@ -350,11 +350,12 @@ def generate_ass(
 # ═══════════════════════════════════════════════════════════
 
 def create_background(duration: float, out: str,
-                      w: int = 1920, h: int = 1080) -> None:
+                      w: int = 1920, h: int = 1080,
+                      crf: int = 23) -> None:
     subprocess.run([
         'ffmpeg', '-y', '-f', 'lavfi', '-i',
         f'color=c=0x080820:s={w}x{h}:d={duration}:r=24',
-        '-c:v', 'libx264', '-preset', 'fast', '-crf', '16',
+        '-c:v', 'libx264', '-preset', 'fast', '-crf', str(crf),
         '-pix_fmt', 'yuv420p', out,
     ], check=True, capture_output=True)
 
@@ -370,7 +371,8 @@ def parse_background_arg(arg: str) -> tuple[str, float]:
 def prepare_custom_background(bg_path: str, out: str, duration: float,
                                w: int = 1920, h: int = 1080,
                                fps: int = 24, fade_sec: float = 2.0,
-                               offset: float = 0.0) -> None:
+                               offset: float = 0.0,
+                               crf: int = 23) -> None:
     """
     Preprocess custom bg.mp4: offset→fps→scale→pad→clip→fade.
     
@@ -416,14 +418,15 @@ def prepare_custom_background(bg_path: str, out: str, duration: float,
         *ffmpeg_input_opts, '-i', bg_path,
         '-vf', ','.join(vf_parts),
         '-t', str(duration),
-        '-c:v', 'libx264', '-preset', 'fast', '-crf', '16',
+        '-c:v', 'libx264', '-preset', 'fast', '-crf', str(crf),
         '-pix_fmt', 'yuv420p', '-an',
         out,
     ], check=True, capture_output=True)
 
 
 def render(bg: str, accomp: str, ass: str | None, out: str,
-           vocal: str | None = None) -> None:
+           vocal: str | None = None,
+           crf: int = 23) -> None:
     """
     Render MKV with 1 or 2 audio tracks.
 
@@ -436,8 +439,8 @@ def render(bg: str, accomp: str, ass: str | None, out: str,
         if ass:
             cmd.extend(['-vf', f'ass={ass}'])
         cmd.extend([
-            '-c:v', 'libx264', '-preset', 'medium', '-crf', '17',
-            '-c:a', 'aac', '-b:a', '320k',
+            '-c:v', 'libx264', '-preset', 'slow', '-crf', str(crf),
+            '-c:a', 'aac', '-q:a', '2',
             '-shortest', '-map', '0:v:0', '-map', '1:a:0',
             '-metadata:s:a:0', 'title=伴唱',
             out,
@@ -451,9 +454,9 @@ def render(bg: str, accomp: str, ass: str | None, out: str,
         if ass:
             cmd.extend(['-vf', f'ass={ass}'])
         cmd.extend([
-            '-c:v', 'libx264', '-preset', 'medium', '-crf', '17',
-            '-c:a:0', 'aac', '-b:a:0', '320k',
-            '-c:a:1', 'aac', '-b:a:1', '320k',
+            '-c:v', 'libx264', '-preset', 'slow', '-crf', str(crf),
+            '-c:a:0', 'aac', '-q:a:0', '2',
+            '-c:a:1', 'aac', '-q:a:1', '2',
             '-map', '0:v:0',
             '-map', '1:a:0',
             '-map', '2:a:0',
@@ -500,6 +503,9 @@ def main():
                          'Append ,+N to seek forward N seconds (skip beginning). '
                          'Append ,-N to delay N seconds (black lead-in + fade in). '
                          'Example: "bg.mp4,+2.1" or "bg.mp4,-2.1"')
+    ap.add_argument('--crf', type=int, default=23,
+                    help='Video quality CRF (0=lossless, 23=default, 28=smaller). '
+                         'Lower = better quality / larger file.')
     ap.add_argument('--keep-temp', action='store_true',
                     help='Keep temporary files')
     args = ap.parse_args()
@@ -545,11 +551,11 @@ def main():
             bg = os.path.join(tmp, 'bg.mp4')
             if args.background:
                 bg_src, bg_offset = parse_background_arg(args.background)
-                prepare_custom_background(bg_src, bg, dur, w, h, offset=bg_offset)
+                prepare_custom_background(bg_src, bg, dur, w, h, offset=bg_offset, crf=args.crf)
             else:
-                create_background(dur, bg, w, h)
+                create_background(dur, bg, w, h, crf=args.crf)
 
-            render(bg, args.accomp, None, args.output, vocal=args.vocal)
+            render(bg, args.accomp, None, args.output, vocal=args.vocal, crf=args.crf)
 
         elif args.json:
             # ═══════════════ STRUCTURED MODE ═══════════════
@@ -585,12 +591,12 @@ def main():
             bg = os.path.join(tmp, 'bg.mp4')
             if args.background:
                 bg_src, bg_offset = parse_background_arg(args.background)
-                prepare_custom_background(bg_src, bg, dur, w, h, offset=bg_offset)
+                prepare_custom_background(bg_src, bg, dur, w, h, offset=bg_offset, crf=args.crf)
             else:
-                create_background(dur, bg, w, h)
+                create_background(dur, bg, w, h, crf=args.crf)
 
             print("[5/5] Rendering → MKV …")
-            render(bg, args.accomp, ass, args.output, vocal=args.vocal)
+            render(bg, args.accomp, ass, args.output, vocal=args.vocal, crf=args.crf)
 
         else:
             # ═══════════════ LEGACY LRC MODE ═══════════════
@@ -655,12 +661,12 @@ def main():
             bg = os.path.join(tmp, 'bg.mp4')
             if args.background:
                 bg_src, bg_offset = parse_background_arg(args.background)
-                prepare_custom_background(bg_src, bg, dur, w, h, offset=bg_offset)
+                prepare_custom_background(bg_src, bg, dur, w, h, offset=bg_offset, crf=args.crf)
             else:
-                create_background(dur, bg, w, h)
+                create_background(dur, bg, w, h, crf=args.crf)
 
             print("[7/7] Rendering → MKV …")
-            render(bg, audio, ass, args.output, vocal=vocal_for_render)
+            render(bg, audio, ass, args.output, vocal=vocal_for_render, crf=args.crf)
 
         sz = os.path.getsize(args.output) / (1024 * 1024)
         print(f"\n  ✓ {args.output}  ({sz:.1f} MB)")
