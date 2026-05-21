@@ -584,7 +584,8 @@ def save_segment_cache(matches, discarded, line_assembly, segments, sections,
 
     Includes all ASR segments and all lyrics lines:
     - Unmatched ASR segments have empty "lines"
-    - Unmatched lyrics are attached to the nearest matched segment
+    - Unmatched lyrics are attached to time-appropriate segments via
+      interpolation between enclosing matched lines
 
     Users can edit 'start'/'end' in this file to correct segment boundaries,
     then re-run to get better forced-alignment results without editing per-character
@@ -622,51 +623,70 @@ def save_segment_cache(matches, discarded, line_assembly, segments, sections,
             "lines": [],
         })
 
-    # ── Unmatched lyrics → attach to nearest matched segment ──
+    # ── Unmatched lyrics → insert in (section, line) order ──
     matched_keys = set(line_assembly.keys())
-    # Build reverse map: matched (si, li) → seg_record index
+    # Build flat index map for all lyrics lines (natural order)
+    flat_keys = []
+    for si in range(len(sections)):
+        for li in range(len(sections[si])):
+            flat_keys.append((si, li))
+    key_to_flat = {k: i for i, k in enumerate(flat_keys)}
+
+    # Map each matched line to the index of its segment record
     key_to_seg_idx = {}
     for idx, rec in enumerate(seg_records):
         for line_info in rec["lines"]:
             key_to_seg_idx[(line_info["section"], line_info["line"])] = idx
 
-    if key_to_seg_idx:
-        # Build flat ordered list of all lyrics line keys
-        flat_keys = []
-        for si in range(len(sections)):
-            for li in range(len(sections[si])):
-                flat_keys.append((si, li))
-        key_to_flat = {k: i for i, k in enumerate(flat_keys)}
+    if matched_keys and key_to_seg_idx:
+        for key in flat_keys:
+            if key in matched_keys:
+                continue
+            # Find closest matched lines before/after by natural order
+            fidx = key_to_flat.get(key)
+            if fidx is None:
+                continue
+            before_key = None
+            after_key = None
+            for mk in matched_keys:
+                mfi = key_to_flat.get(mk)
+                if mfi is None:
+                    continue
+                if mfi < fidx:
+                    if before_key is None or mfi > key_to_flat.get(before_key, -1):
+                        before_key = mk
+                elif mfi > fidx:
+                    if after_key is None or mfi < key_to_flat.get(after_key, float('inf')):
+                        after_key = mk
 
-        for si in range(len(sections)):
-            for li in range(len(sections[si])):
-                key = (si, li)
-                if key in matched_keys:
-                    continue
-                # Find nearest matched line by flat-index distance
-                key_idx = key_to_flat.get(key)
-                if key_idx is None:
-                    continue
-                best_dist = float('inf')
-                best_matched_key = None
-                for mkey in matched_keys:
-                    mi = key_to_flat.get(mkey)
-                    if mi is None:
-                        continue
-                    dist = abs(mi - key_idx)
-                    if dist < best_dist:
-                        best_dist = dist
-                        best_matched_key = mkey
-                if best_matched_key and best_matched_key in key_to_seg_idx:
-                    seg_idx = key_to_seg_idx[best_matched_key]
-                    seg_records[seg_idx]["lines"].append({
-                        "section": int(si),
-                        "line": int(li),
-                        "text": sections[si][li],
-                    })
+            # Attach to the closer of the two enclosing matched segments
+            if before_key is not None and after_key is not None:
+                dist_before = fidx - key_to_flat[before_key]
+                dist_after = key_to_flat[after_key] - fidx
+                chosen = before_key if dist_before <= dist_after else after_key
+            else:
+                chosen = before_key or after_key
+
+            if chosen and chosen in key_to_seg_idx:
+                seg_idx = key_to_seg_idx[chosen]
+            else:
+                continue
+
+            seg_records[seg_idx]["lines"].append({
+                "section": int(key[0]),
+                "line": int(key[1]),
+                "text": sections[key[0]][key[1]],
+            })
+
+    # ── Sort lines within each segment by (section, line) ──
+    for rec in seg_records:
+        rec["lines"].sort(key=lambda l: (l["section"], l["line"]))
 
     # ── Sort segment records by start time (mixed matched + discarded) ──
     seg_records.sort(key=lambda r: r["start"])
+
+    # ── Global order correction ──
+    seg_records = _fix_global_line_order(seg_records)
 
     data = {
         "audio_duration_s": round(total_dur, 3),
@@ -679,6 +699,41 @@ def save_segment_cache(matches, discarded, line_assembly, segments, sections,
     print(f"[tolrc] 分段边界缓存 → {cache_path}")
 
 
+def _fix_global_line_order(seg_records: list):
+    """Ensure lines across segments (sorted by start time) follow
+    monotonic (section, line) order. Moves out-of-place lines backward
+    and removes emptied segments. Iterates to convergence."""
+    changed = True
+    while changed:
+        changed = False
+        for i in range(len(seg_records) - 1, 0, -1):
+            prev = seg_records[i - 1]
+            curr = seg_records[i]
+            if not curr["lines"]:
+                continue
+            if not prev["lines"]:
+                prev["lines"] = curr["lines"]
+                curr["lines"] = []
+                changed = True
+                continue
+            prev_max_key = max((l["section"], l["line"]) for l in prev["lines"])
+            to_move = []
+            keep = []
+            for l in curr["lines"]:
+                if (l["section"], l["line"]) <= prev_max_key:
+                    to_move.append(l)
+                else:
+                    keep.append(l)
+            if to_move:
+                prev["lines"].extend(to_move)
+                prev["lines"].sort(key=lambda l: (l["section"], l["line"]))
+                curr["lines"] = keep
+                curr["lines"].sort(key=lambda l: (l["section"], l["line"]))
+                changed = True
+        seg_records = [r for r in seg_records if r["lines"]]
+    return seg_records
+
+
 def load_segment_cache(cache_path: str):
     """Load segmentation boundaries from cache.
 
@@ -688,17 +743,30 @@ def load_segment_cache(cache_path: str):
     with open(cache_path, 'r', encoding='utf-8') as f:
         data = json.load(f)
 
+    seg_records = []
+    for seg in data.get("alignment_segments", []):
+        lines = [{"section": l["section"], "line": l["line"], "text": l["text"]}
+                 for l in seg.get("lines", [])]
+        lines.sort(key=lambda l: (l["section"], l["line"]))
+        seg_records.append({
+            "start": seg["start"],
+            "end": seg["end"],
+            "lines": lines,
+        })
+
+    if not seg_records:
+        raise ValueError("缓存中没有有效分段")
+
+    # Sort by start time, then fix global line order
+    seg_records.sort(key=lambda r: r["start"])
+    seg_records = _fix_global_line_order(seg_records)
+
     seg_list = []
     total_lines = 0
-    for seg in data.get("alignment_segments", []):
-        start = seg["start"]
-        end = seg["end"]
-        lines = [(l["section"], l["line"], l["text"]) for l in seg.get("lines", [])]
-        seg_list.append((start, end, lines))
+    for rec in seg_records:
+        lines = [(l["section"], l["line"], l["text"]) for l in rec["lines"]]
+        seg_list.append((rec["start"], rec["end"], lines))
         total_lines += len(lines)
-
-    if not seg_list:
-        raise ValueError("缓存中没有有效分段")
 
     print(f"[tolrc] 从分段缓存加载: {cache_path}")
     print(f"        {len(seg_list)} 个对齐段, {total_lines} 行歌词")
@@ -1097,9 +1165,19 @@ def align_with_asr_guidance(align_model, asr_model, audio, sr,
                 cache = json.load(f)
             if (cache.get('audio_duration_s') and
                     abs(cache['audio_duration_s'] - total_dur) < 1.0):
-                segments = [(s, e) for s, e in cache['vad_segments']]
-                asr_outputs = [(r['text'], r['seg_idx'])
-                               for r in cache['asr_results']]
+                if 'segments' in cache:
+                    # 新版合并格式: segments=[{start, end, text}, ...]
+                    segments = []
+                    asr_outputs = []
+                    for idx, entry in enumerate(cache['segments']):
+                        segments.append((entry['start'], entry['end']))
+                        if entry.get('text'):
+                            asr_outputs.append((entry['text'], idx))
+                else:
+                    # 旧版分离格式: vad_segments + asr_results
+                    segments = [(s, e) for s, e in cache['vad_segments']]
+                    asr_outputs = [(r['text'], r['seg_idx'])
+                                   for r in cache['asr_results']]
                 print(f"[tolrc] 从缓存加载 VAD+ASR: {vad_asr_cache_path}")
                 print(f"        VAD 片段: {len(segments)}, "
                       f"ASR 有效: {len(asr_outputs)}")
@@ -1122,14 +1200,19 @@ def align_with_asr_guidance(align_model, asr_model, audio, sr,
 
         # ── Save cache ──
         if vad_asr_cache_path:
+            asr_map = {idx: text for text, idx in asr_outputs}
+            seg_entries = []
+            for idx, (s, e) in enumerate(segments):
+                entry = {
+                    'start': round(float(s), 3),
+                    'end': round(float(e), 3),
+                    'text': asr_map.get(idx, ''),
+                }
+                seg_entries.append(entry)
             cache_data = {
                 'audio_duration_s': total_dur,
                 'sample_rate': sr,
-                'vad_segments': [[float(s), float(e)] for s, e in segments],
-                'asr_results': [
-                    {'seg_idx': idx, 'text': text}
-                    for text, idx in asr_outputs
-                ],
+                'segments': seg_entries,
             }
             os.makedirs(os.path.dirname(vad_asr_cache_path) or '.', exist_ok=True)
             with open(vad_asr_cache_path, 'w', encoding='utf-8') as f:
