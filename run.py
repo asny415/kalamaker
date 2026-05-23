@@ -187,6 +187,10 @@ def main():
                     help="tolrc 详细调试输出")
     ap.add_argument("--min-silence", type=float, default=0.5,
                     help="VAD 最小静音时长(秒) (默认: 0.5)")
+    ap.add_argument("--use-source-audio", action="store_true",
+                    help="歌词对齐使用 sources 中的原始音频，而非分离后的人声")
+    ap.add_argument("--use-lead-vocals", action="store_true",
+                    help="歌词对齐使用 lead_vocals.mp3（二阶段分离后主唱人声）")
     ap.add_argument("--crf", type=int, default=23,
                     help="视频质量 CRF (0=无损, 23=默认, 28=更小体积) (默认: 23)")
     args = ap.parse_args()
@@ -362,9 +366,15 @@ def main():
             if not json_path.exists() and not lrc_path.exists():
                 print(f"  ⚠ 警告: 找不到 {lrc_path} 或 {json_path}，make_karaoke 可能会失败")
         else:
+            if args.use_source_audio:
+                align_audio = input_path
+            elif args.use_lead_vocals:
+                align_audio = lead_vocals_path
+            else:
+                align_audio = vocal_sep_path
             tolrc_cmd = [
                 sys.executable, str(base_dir / "tolrc.py"),
-                "--audio", str(vocal_sep_path),
+                "--audio", str(align_audio),
                 "--lyrics-file", lyrics_file,
                 "--output", str(lrc_path),
                 "--json-output", str(json_path),
