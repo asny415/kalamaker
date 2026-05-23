@@ -253,7 +253,7 @@ def generate_ass(
         )
         f.write(
             f'Style: Even_P,{font_name},{font_size},&H00FFFFFF,&H00FFFFFF,'
-            f'&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,3,1,'
+            f'&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,3,1,'
             f'1,{m_sides},0,{mv_upper},1\n'
         )
         f.write(
@@ -263,7 +263,7 @@ def generate_ass(
         )
         f.write(
             f'Style: Odd_P,{font_name},{font_size},&H00FFFFFF,&H00FFFFFF,'
-            f'&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,3,1,'
+            f'&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,3,1,'
             f'3,0,{m_sides},{mv_lower},1\n'
         )
         f.write(
