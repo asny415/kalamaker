@@ -191,6 +191,8 @@ def main():
                     help="歌词对齐使用 sources 中的原始音频，而非分离后的人声")
     ap.add_argument("--use-lead-vocals", action="store_true",
                     help="歌词对齐使用 lead_vocals.mp3（二阶段分离后主唱人声）")
+    ap.add_argument("--use-raw-vocals", action="store_true",
+                    help="歌词对齐使用 raw_vocals.mp3（一阶段分离后含和声的人声）")
     ap.add_argument("--crf", type=int, default=23,
                     help="视频质量 CRF (0=无损, 23=默认, 28=更小体积) (默认: 23)")
     args = ap.parse_args()
@@ -370,6 +372,8 @@ def main():
                 align_audio = input_path
             elif args.use_lead_vocals:
                 align_audio = lead_vocals_path
+            elif args.use_raw_vocals:
+                align_audio = raw_vocals_path
             else:
                 align_audio = vocal_sep_path
             tolrc_cmd = [
