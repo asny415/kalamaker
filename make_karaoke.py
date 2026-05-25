@@ -221,10 +221,10 @@ def generate_ass(
         k_end[gidx] = max(k_end[gidx], last_t + 0.3)
 
     # ── Vertical layout ──
-    mv_lower = int(font_size)  # depends on font size
-    mv_upper = int(mv_lower + font_size * 1.2)          # upper line above lower line
-    mv_cd_above = mv_upper + font_size + 30   # countdown above upper (left) subtitle
-    mv_cd_side  = mv_lower                     # countdown beside lower (right) subtitle
+    mv_lower = 10                                      # lower line 10px from screen bottom
+    mv_upper = font_size + 20                          # upper line: 10px gap to lower line top
+    mv_cd_above = mv_upper + font_size + 20            # countdown above upper (left) subtitle
+    mv_cd_side  = mv_lower                              # countdown beside lower (right) subtitle
     m_sides  = int(px * 0.08)
 
     with open(output_path, 'w', encoding='utf-8') as f:
