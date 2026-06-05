@@ -157,6 +157,43 @@ def _ts(secs: float) -> str:
     return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
 
 
+def _estimate_text_width(text: str, font_size: int) -> float:
+    """Estimate pixel width of a text line at given font size.
+
+    CJK / fullwidth characters ~= font_size wide.
+    ASCII / narrow characters   ~= font_size * 0.5 wide.
+    """
+    cjk_ranges = [
+        (0x1100, 0x11FF), (0x2E80, 0x9FFF), (0xAC00, 0xD7AF),
+        (0xF900, 0xFAFF), (0xFF01, 0xFF60), (0xFFE0, 0xFFE6),
+        (0x1F300, 0x1F5FF), (0x1F900, 0x1F9FF),
+    ]
+    def _is_cjk(c: str) -> bool:
+        cp = ord(c)
+        return any(lo <= cp <= hi for lo, hi in cjk_ranges)
+
+    w = 0.0
+    for ch in text:
+        w += font_size if _is_cjk(ch) else font_size * 0.5
+    return w
+
+
+def _scale_font(text: str, base_size: int, avail_width: float,
+                min_scale: float = 0.55) -> int:
+    """Return a per-line font size that fits within avail_width.
+
+    Returns base_size when text already fits; otherwise clamps to
+    base_size * min_scale at minimum.
+    """
+    est = _estimate_text_width(text, base_size)
+    if est <= avail_width:
+        return base_size
+    needed = int(base_size * avail_width / est)
+    if needed < int(base_size * min_scale):
+        needed = int(base_size * min_scale)
+    return max(needed, 14)
+
+
 def _kf(line: list) -> str:
     """Build \\kf-tagged ASS text for one line."""
     parts = []
@@ -179,6 +216,7 @@ def generate_ass(
     font_name: str = "Noto Sans CJK HK",
     font_size: int = 148,
     resolution: tuple = (1920, 1080),
+    min_font_scale: float = 0.55,
 ) -> None:
     """
     Generate ASS with alternating two-line karaoke layout.
@@ -190,9 +228,18 @@ def generate_ass(
         and the first line of the next paragraph is previewed.
       - Within a paragraph, lines alternate left / right so the
         active line never jumps sides.
+
+    Long lines are automatically scaled down (min_font_scale *
+    font_size) to avoid overflowing the screen.
     """
     px, py = resolution
     all_lines = [ln for sec in sections for ln in sec]
+
+    # Available text width: side margin only applies to ONE side per
+    # alignment (MarginL for left-aligned, MarginR for right-aligned),
+    # so the usable span is px minus a single margin.
+    m_sides  = int(px * 0.08)
+    avail_width = px - m_sides
 
     # Map global line index → (section_idx, local_idx)
     line_map = []
@@ -225,7 +272,6 @@ def generate_ass(
     mv_upper = font_size + 20                          # upper line: 10px gap to lower line top
     mv_cd_above = mv_upper + font_size + 20            # countdown above upper (left) subtitle
     mv_cd_side  = mv_lower                              # countdown beside lower (right) subtitle
-    m_sides  = int(px * 0.08)
 
     with open(output_path, 'w', encoding='utf-8') as f:
         f.write(
@@ -297,6 +343,10 @@ def generate_ass(
             l_end = k_end[gidx]
             l_text = ''.join(ch for _, ch in ln)
 
+            # Per-line font scaling for long lines
+            scaled_size = _scale_font(l_text, font_size, avail_width, min_font_scale)
+            fs_tag = f"{{\\fs{scaled_size}}}" if scaled_size != font_size else ""
+
             is_even = (loc_i % 2 == 0)
             k_style = 'Even_K' if is_even else 'Odd_K'
 
@@ -329,11 +379,12 @@ def generate_ass(
                     # Preview the upcoming first line at its actual position
                     preview_style = 'Even_P' if is_even else 'Odd_P'
                     f.write(f'Dialogue: 2,{_ts(cd_start)},{_ts(l_start)},'
-                            f'{preview_style},,0,0,0,,{{\\fade(300,200)}}{l_text}\n')
+                            f'{preview_style},,0,0,0,,'
+                            f'{fs_tag}{{\\fade(300,200)}}{l_text}\n')
 
             # ── Karaoke ──
             f.write(f'Dialogue: 1,{_ts(l_start)},{_ts(l_end)},'
-                    f'{k_style},,0,0,0,,{_kf(ln)}\n')
+                    f'{k_style},,0,0,0,,{fs_tag}{_kf(ln)}\n')
 
             # ── Preview of next line ──
             if not is_last_in_section:
@@ -341,8 +392,10 @@ def generate_ass(
                 next_even = (next_loc % 2 == 0)
                 next_style = 'Even_P' if next_even else 'Odd_P'
                 next_text = ''.join(ch for _, ch in all_lines[gidx + 1])
+                next_scaled = _scale_font(next_text, font_size, avail_width, min_font_scale)
+                next_fs = f"{{\\fs{next_scaled}}}" if next_scaled != font_size else ""
                 f.write(f'Dialogue: 2,{_ts(l_start)},{_ts(l_end)},'
-                        f'{next_style},,0,0,0,,{next_text}\n')
+                        f'{next_style},,0,0,0,,{next_fs}{next_text}\n')
 
 
 # ═══════════════════════════════════════════════════════════
@@ -508,6 +561,10 @@ def main():
                          'Lower = better quality / larger file.')
     ap.add_argument('--keep-temp', action='store_true',
                     help='Keep temporary files')
+    ap.add_argument('--min-font-scale', type=float, default=0.55,
+                    help='Minimum font scale for long lines (0.0-1.0, default 0.55). '
+                         'Lines too wide for screen are scaled down but not below '
+                         'font_size * min_font_scale.')
     args = ap.parse_args()
 
     skip_subtitles = not args.json and not args.lrc
@@ -585,7 +642,8 @@ def main():
             generate_ass(sections, dur, ass,
                          title=title, artist=artist,
                          font_name=args.font, font_size=args.font_size,
-                         resolution=(w, h))
+                         resolution=(w, h),
+                         min_font_scale=args.min_font_scale)
 
             print("[4/5] Background video …")
             bg = os.path.join(tmp, 'bg.mp4')
@@ -655,7 +713,8 @@ def main():
             generate_ass(sections, dur, ass,
                          title=args.title, artist=args.artist,
                          font_name=args.font, font_size=args.font_size,
-                         resolution=(w, h))
+                         resolution=(w, h),
+                         min_font_scale=args.min_font_scale)
 
             print("[6/7] Background video …")
             bg = os.path.join(tmp, 'bg.mp4')
