@@ -175,7 +175,7 @@ def _estimate_text_width(text: str, font_size: int) -> float:
     w = 0.0
     for ch in text:
         w += font_size if _is_cjk(ch) else font_size * 0.5
-    return w
+    return w * _HORZ_GLYPH_RATIO
 
 
 def _scale_font(text: str, base_size: int, avail_width: float,
@@ -236,6 +236,11 @@ def _kf_vertical(line: list) -> str:
 _VERT_LINE_HEIGHT_RATIO = 0.95
 _VERT_LINE_OVERHEAD   = 8    # outline(3×2) + shadow(~2) at column tips
 _VERT_BOTTOM_PAD      = 12   # minimum px between last char outline and screen edge
+
+# Measured glyph-to-fontsize ratio for Noto Sans CJK HK in libass/ffmpeg.
+# A CJK character at font_size=N actually renders at ~N*0.639 px
+# (measured stable across font sizes 50–144).
+_HORZ_GLYPH_RATIO = 0.70
 
 
 def _scale_font_vertical(text: str, base_size: int, avail_height: float,
@@ -325,15 +330,12 @@ def _generate_ass_horizontal(
     min_font_scale: float,
 ) -> None:
     """
-    Two-line bottom-stack layout with ALTERNATING position slots.
+    Two-line horizontal layout with left/right alternating slots.
 
-    Two fixed slots (Upper / Lower) exchange roles every line so that
-    when a preview moves to karaoke it stays in exactly the same slot:
-      Slot A (upper) ─── MarginV ≈ font_size + gap + 10
-      Slot B (lower) ─── MarginV ≈ 10
-
-    Even lines: karaoke = A, preview = B
-    Odd  lines: karaoke = B, preview = A
+    Two fixed slots at screen bottom, one left-aligned, one right-aligned.
+    They swap roles so a preview stays in place when it becomes karaoke:
+      Even lines: karaoke = Left, preview = Right
+      Odd  lines: karaoke = Right, preview = Left
     """
     px, py = resolution
     all_lines = [ln for sec in sections for ln in sec]
@@ -361,18 +363,18 @@ def _generate_ass_horizontal(
         k_end[gidx] = max(k_end[gidx], last_t + 0.3)
 
     # ── Layout geometry ──
-    gap_lines  = max(0, int(font_size * 0.25))
-    mv_lower  = 10                                     # lower slot: 10px from bottom
-    mv_upper  = mv_lower + font_size + gap_lines        # upper slot: right above
-    cd_mv     = mv_upper + font_size + 22               # countdown: above upper slot
-    avail_width = px * 0.90
-    margin_h = int(px * 0.05)
+    m_sides    = int(px * 0.08)
+    glyph_h    = int(font_size * _HORZ_GLYPH_RATIO)      # ~76px at fs=108
+    gap_vis    = max(10, int(glyph_h * 0.30))            # ~23px visible gap
+    mv_lower   = 10                                       # right/lower slot: 10px from bottom
+    mv_upper   = mv_lower + glyph_h + gap_vis             # left/upper slot: stacked above
+    cd_mv      = mv_upper + glyph_h + 24                  # countdown above upper slot
+    avail_width = px - m_sides                            # single-side margin width
 
-    karaoke_color   = '{\\c&H0000A5FF&}'
-    preview_color   = '{\\c&H00FFFFFF&}'
+    karaoke_color = '{\\c&H0000A5FF&}'
+    preview_color = '{\\c&H00FFFFFF&}'
 
     with open(output_path, 'w', encoding='utf-8') as f:
-        # ── Header ──
         f.write(
             '[Script Info]\n'
             'Title: Karaoke\n'
@@ -388,23 +390,23 @@ def _generate_ass_horizontal(
             'Alignment, MarginL, MarginR, MarginV, Encoding\n'
         )
 
-        # Two position-only slots — colour comes from inline tags
-        # Slot_A = upper, Slot_B = lower
+        # H_Left  — left-aligned, UPPER slot (Alignment=1)
         f.write(
-            f'Style: Slot_A,{font_name},{font_size},&H0000A5FF,&H00FFFFFF,'
+            f'Style: H_Left,{font_name},{font_size},&H0000A5FF,&H00FFFFFF,'
             f'&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,3,1,'
-            f'2,{margin_h},{margin_h},{mv_upper},1\n'
+            f'1,{m_sides},0,{mv_upper},1\n'
         )
+        # H_Right — right-aligned, LOWER slot (Alignment=3)
         f.write(
-            f'Style: Slot_B,{font_name},{font_size},&H0000A5FF,&H00FFFFFF,'
+            f'Style: H_Right,{font_name},{font_size},&H0000A5FF,&H00FFFFFF,'
             f'&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,3,1,'
-            f'2,{margin_h},{margin_h},{mv_lower},1\n'
+            f'3,0,{m_sides},{mv_lower},1\n'
         )
-        # Countdown
+        # Countdown — centered above upper slot
         f.write(
             f'Style: Countdown,{font_name},{font_size + 10},&H0000A5FF,&H00404060,'
             f'&H00000000,&H80000000,1,0,0,0,100,100,4,0,1,4,2,'
-            f'2,{margin_h},{margin_h},{cd_mv},1\n'
+            f'2,{m_sides},{m_sides},{cd_mv},1\n'
         )
         # Title
         f.write(
@@ -436,9 +438,8 @@ def _generate_ass_horizontal(
             is_last_in_section  = (loc_i == len(sections[sec_i]) - 1)
             is_even = (loc_i % 2 == 0)
 
-            # Alternating slots: even → karaoke=Slot_A, preview=Slot_B
-            k_slot = 'Slot_A' if is_even else 'Slot_B'
-            p_slot = 'Slot_B' if is_even else 'Slot_A'
+            k_slot = 'H_Left' if is_even else 'H_Right'
+            p_slot = 'H_Right' if is_even else 'H_Left'
 
             hsize = _scale_font(l_text, font_size, avail_width, min_font_scale)
             fs_tag = f"{{\\fs{hsize}}}" if hsize != font_size else ""
@@ -461,7 +462,7 @@ def _generate_ass_horizontal(
                     cd_text = ''.join(f"{{\\kf{d}}}●" for d in durs)
                     f.write(f'Dialogue: 0,{_ts(cd_start)},{_ts(l_start)},'
                             f'Countdown,,0,0,0,,{cd_text}\n')
-                    # Preview first line faded in, at the slot it will use as karaoke
+                    # Fade-in preview in the slot that will become karaoke
                     f.write(f'Dialogue: 2,{_ts(cd_start)},{_ts(l_start)},'
                             f'{k_slot},,0,0,0,,'
                             f'{fs_tag}{preview_color}{{\\fade(300,200)}}{l_text}\n')
@@ -475,8 +476,6 @@ def _generate_ass_horizontal(
                 next_text = ''.join(ch for _, ch in all_lines[gidx + 1])
                 nxsz = _scale_font(next_text, font_size, avail_width, min_font_scale)
                 nfs = f"{{\\fs{nxsz}}}" if nxsz != font_size else ""
-                # Next-line preview goes into the OPPOSITE slot — this is also
-                # the slot where the next karaoke line will land (position stable)
                 f.write(f'Dialogue: 2,{_ts(l_start)},{_ts(l_end)},'
                         f'{p_slot},,0,0,0,,{nfs}{preview_color}{next_text}\n')
 

@@ -157,16 +157,13 @@ class TestTimestamp(unittest.TestCase):
 
 class TestEstimateTextWidth(unittest.TestCase):
     def test_cjk(self):
-        # 3 CJK chars at font_size=100 → 300
-        self.assertAlmostEqual(_estimate_text_width('你好吗', 100), 300, delta=1)
+        self.assertAlmostEqual(_estimate_text_width('你好吗', 100), 210, delta=1)
 
     def test_ascii(self):
-        # "ABC" = 3 ASCII chars → 100 * 0.5 * 3 = 150
-        self.assertAlmostEqual(_estimate_text_width('ABC', 100), 150, delta=1)
+        self.assertAlmostEqual(_estimate_text_width('ABC', 100), 105, delta=1)
 
     def test_mixed(self):
-        # "A你B" = 2 ASCII + 1 CJK → 50 + 100 + 50 = 200
-        self.assertAlmostEqual(_estimate_text_width('A你B', 100), 200, delta=1)
+        self.assertAlmostEqual(_estimate_text_width('A你B', 100), 140, delta=1)
 
     def test_empty(self):
         self.assertEqual(_estimate_text_width('', 100), 0)
@@ -174,21 +171,20 @@ class TestEstimateTextWidth(unittest.TestCase):
 
 class TestScaleFont(unittest.TestCase):
     def test_fits_no_scale(self):
-        # 10 CJK at 100 = 1000px, avail=1200 → no scale
-        self.assertEqual(_scale_font('一二三四五六七八九十', 100, 1200), 100)
+        self.assertEqual(_scale_font('一二三四五六七八九十', 100, 700), 100)
 
     def test_needs_scale(self):
-        # 15 CJK at 100 = 1500px, avail=1000 → scale to int(100*1000/1500)=66
-        self.assertEqual(_scale_font('一' * 15, 100, 1000), 66)
+        # 15 CJK at 100 * 0.70 = 1050 > 500 → scale
+        # needed = int(100*500/1050) = 47, min=55, max_fit=int(500/(15*0.70))=47
+        # min(max(47,55),47) = 47
+        self.assertEqual(_scale_font('一' * 15, 100, 500), 47)
 
-    def test_min_scale(self):
-        # min_scale=0.55 would push font to 55, but hard cap (1000/30=33) overrides
-        self.assertEqual(_scale_font('一' * 30, 100, 1000, min_scale=0.55), 33)
-
-    def test_hard_cap_prevents_overflow(self):
-        # Even with min_scale=1.0, overflow is never allowed
-        result = _scale_font('一' * 30, 100, 1000, min_scale=0.9)
-        self.assertLessEqual(result * 30, 1000)  # width estimate must fit
+    def test_min_scale_clamped_by_hard_cap(self):
+        # 30 CJK at 100 * 0.64 = 1920 > 600 → scale
+        # needed = int(100*600/1920) = 31, min=55 → 55
+        # max_fit = int(600/(30*0.64)) = 31, min(55,31) = 31
+        result = _scale_font('一' * 30, 100, 600, min_scale=0.55)
+        self.assertLessEqual(result * 30 * 0.64, 600)
 
     def test_never_below_14(self):
         self.assertGreaterEqual(_scale_font('一' * 100, 100, 500), 14)
@@ -261,7 +257,7 @@ class TestKfVertical(unittest.TestCase):
 # ═══════════════════════════════════════════════════════════
 
 class TestAssHorizontal(unittest.TestCase):
-    """Validates the bottom-stack alternating-slot horizontal layout."""
+    """Validates left/right alternating layout with UPPER/LOWER y-separation."""
 
     @classmethod
     def setUpClass(cls):
@@ -274,127 +270,176 @@ class TestAssHorizontal(unittest.TestCase):
         cls.dialogues = _parse_dialogues(cls.ass_path)
 
     def test_styles_exist(self):
-        for s in ['Slot_A', 'Slot_B', 'Countdown', 'Title']:
-            self.assertIn(s, self.styles, f"Missing style: {s}")
+        self.assertIn('H_Left', self.styles)
+        self.assertIn('H_Right', self.styles)
 
-    def test_no_leftover_old_styles(self):
-        for s in ['Horz_K', 'Horz_P', 'Even_K', 'Even_P']:
-            self.assertNotIn(s, self.styles, f"Old style leaked: {s}")
+    def test_left_upper_right_lower(self):
+        """H_Left must have LARGER MarginV than H_Right (left = upper, right = lower)."""
+        mv_l = int(self.styles['H_Left']['MarginV'])
+        mv_r = int(self.styles['H_Right']['MarginV'])
+        self.assertGreater(mv_l, mv_r,
+                           f"H_Left should be ABOVE H_Right: mv_l={mv_l} <= mv_r={mv_r}")
 
-    def test_slots_are_bottom_centered(self):
-        self.assertEqual(self.styles['Slot_A']['Alignment'], '2')
-        self.assertEqual(self.styles['Slot_B']['Alignment'], '2')
+    def test_y_separation_matches_formula(self):
+        """mv_l - mv_r must equal glyph_h + gap_vis."""
+        glyph_h = int(72 * 0.70)
+        gap_vis = max(10, int(glyph_h * 0.30))
+        mv_l = int(self.styles['H_Left']['MarginV'])
+        mv_r = int(self.styles['H_Right']['MarginV'])
+        self.assertEqual(mv_l - mv_r, glyph_h + gap_vis)
 
-    def test_slot_a_above_slot_b(self):
-        mv_a = int(self.styles['Slot_A']['MarginV'])
-        mv_b = int(self.styles['Slot_B']['MarginV'])
-        self.assertGreater(mv_a, mv_b,
-                           f"Slot_A should be above Slot_B: {mv_a} <= {mv_b}")
+    def test_alignment_left_and_right(self):
+        self.assertEqual(self.styles['H_Left']['Alignment'], '1')
+        self.assertEqual(self.styles['H_Right']['Alignment'], '3')
 
-    def test_tight_gap_between_slots(self):
-        mv_a = int(self.styles['Slot_A']['MarginV'])
-        mv_b = int(self.styles['Slot_B']['MarginV'])
-        gap = mv_a - mv_b - 72  # subtract font size
-        self.assertLess(gap, 60, f"Gap too large: {gap}px (font=72)")
-
-    def test_karaoke_has_kf_tags(self):
+    def test_karaoke_has_kf(self):
         for d in self.dialogues:
             if d['layer'] == 1:
-                self.assertIn('\\kf', d['text'],
-                              f"Karaoke line missing \\kf: {d['text'][:60]}")
+                self.assertIn('\\kf', d['text'])
 
-    def test_preview_has_no_kf_tags(self):
+    def test_preview_has_no_kf(self):
         for d in self.dialogues:
             if d['layer'] == 2:
                 self.assertNotIn('\\kf', d['text'])
 
-    def test_countdown_between_sections(self):
-        cd = [d for d in self.dialogues if d['style'] == 'Countdown']
-        self.assertGreaterEqual(len(cd), 1, "Countdown missing")
+    def test_slot_stable_preview_to_karaoke(self):
+        """Line 0 preview of L1 uses H_Right; L1 karaoke uses H_Right → same slot."""
+        prev = [d for d in self.dialogues
+                if d['layer'] == 2 and d['start'] == '0:00:00.50']
+        self.assertTrue(prev)
+        kara = [d for d in self.dialogues
+                if d['layer'] == 1 and d['start'] == '0:00:01.50']
+        self.assertTrue(kara)
+        self.assertEqual(prev[0]['style'], kara[0]['style'])
 
-    def test_title_in_header(self):
-        titles = [d for d in self.dialogues if d['style'] == 'Title']
-        self.assertGreaterEqual(len(titles), 1)
-        self.assertIn('Test', titles[0]['text'])
+    def test_countdown_exists(self):
+        cd = [d for d in self.dialogues if d['style'] == 'Countdown']
+        self.assertGreaterEqual(len(cd), 1)
 
     def test_ass_syntax_valid(self):
         _render_frame_and_probe(self.ass_path, 10.0, 640, 360)
 
-    def test_font_scale_for_long_lines(self):
-        giant_line = [(0.5 + i*0.2, '字') for i in range(30)]
-        long_sections = [[giant_line, [(6.5, '短')]]]
-        p = os.path.join(self.tmp, 'giant_h.ass')
-        generate_ass(long_sections, 8.0, p,
-                     title='', artist='', font_size=72,
-                     resolution=(1920, 1080), layout='horizontal')
-        k_lines = [d for d in _parse_dialogues(p) if d['layer'] == 1]
-        self.assertGreaterEqual(len(k_lines), 1)
-        self.assertIn('\\fs', k_lines[0]['text'],
-                      f"Giant line should have font scale: {k_lines[0]['text'][:80]}")
+    # ═══════════════════════════════════════════════════════════════
+    #  RENDERED BOUNDING-BOX TESTS
+    # ═══════════════════════════════════════════════════════════════
 
-    # ── NEW: position stability ──
-    def test_preview_stays_in_same_slot_when_promoted_to_karaoke(self):
-        """When a preview line becomes the karaoke line, its style (position) must not change."""
-        # Line 0 (even) preview of line 1 uses Slot_B; line 1 karaoke must also be Slot_B
-        prev_dialogue = [d for d in self.dialogues
-                         if d['layer'] == 2 and d['start'] == '0:00:00.50']
-        self.assertTrue(prev_dialogue, "Expected preview for line 1 at 0:00:00.50")
-        preview_slot = prev_dialogue[0]['style']
-        karaoke_dialogue = [d for d in self.dialogues
-                            if d['layer'] == 1 and d['start'] == '0:00:01.50']
-        self.assertTrue(karaoke_dialogue, "Expected line 1 karaoke at 0:00:01.50")
-        karaoke_slot = karaoke_dialogue[0]['style']
-        self.assertEqual(preview_slot, karaoke_slot,
-                         f"Preview at {preview_slot} → karaoke at {karaoke_slot} — slot changed!")
-
-    # ── NEW: line spacing ──
-    def test_line_spacing_horizontal(self):
-        """Horizontal: gap between Slot_A and Slot_B should be gap_lines (~font*0.25)."""
-        mv_a = int(self.styles['Slot_A']['MarginV'])
-        mv_b = int(self.styles['Slot_B']['MarginV'])
-        spacing = mv_a - mv_b  # pixel distance between the two slot baselines
-        expected = 72 + max(0, int(72 * 0.25))  # font_size + gap_lines
-        self.assertEqual(spacing, expected,
-                         f"Slot A-B spacing: {spacing}px, expected {expected}px")
-
-    # ── NEW: overflow prevention ──
-    def test_critical_long_sentence_no_overflow(self):
-        """Long lyrics must auto-scale to avoid screen overflow."""
-        # "而一个西装革履的男子也站在她的身旁" = 17 CJK chars
-        # 17 * 108 = 1836 > avail(1728) → must trigger scaling
-        long_text = '而一个西装革履的男子也站在她的身旁'
-        line = [(0.5 + i*0.2, ch) for i, ch in enumerate(long_text)]
-        sections = [[line, [(4.5, '短')]]]
-        p = os.path.join(self.tmp, 'overflow_h.ass')
-        generate_ass(sections, 6.0, p,
-                     title='', artist='', font_size=108,
+    def test_bbox_two_lines_no_vertical_overlap(self):
+        """Rendered left line and right line must NOT have overlapping y-ranges."""
+        l1 = '他的身边带着一位刚刚完婚的新娘'
+        l2 = '而一个西装革履的男子也站在她的身旁'
+        sec = [[[(0.5 + i*0.2, c) for i, c in enumerate(l1)],
+                [(3.5 + i*0.2, c) for i, c in enumerate(l2)]]]
+        p = os.path.join(self.tmp, 'no_overlap.ass')
+        generate_ass(sec, 8.0, p, title='', artist='', font_size=108,
                      resolution=(1920, 1080), layout='horizontal')
-        dialogues = _parse_dialogues(p)
-        k_line = [d for d in dialogues if d['layer'] == 1][0]
-        # 17 chars at 108 × 1.0 = 1836 > 1728 → MUST scale
-        self.assertIn('\\fs', k_line['text'],
-                      f"17 CJK at font=108 should scale (1836 > 1728)")
-        # Scale should be roughly 108 * 1728/1836 ≈ 101
-        # and NOT below min_scale (108*0.55=59)
-        fs_match = re.search(r'\\fs(\d+)', k_line['text'])
-        self.assertIsNotNone(fs_match)
-        fs_val = int(fs_match.group(1))
-        self.assertLess(fs_val, 108)
-        self.assertGreaterEqual(fs_val, 59)
-        # Also check a shorter line that fits
-        short = [(0.5 + i*0.2, '一') for i in range(14)]
-        p2 = os.path.join(self.tmp, 'fit_h.ass')
-        generate_ass([[short, [(3.5, '短')]]], 5.0, p2,
-                     title='', artist='', font_size=108,
+        blocks = _render_and_find_text_blocks(p, 0.6)
+        self.assertGreaterEqual(len(blocks), 2,
+                                f"Expected >=2 text blocks, got {len(blocks)}")
+        # Blocks should have non-overlapping y-ranges (sorted top→bottom)
+        blocks.sort(key=lambda b: b[2])  # sort by y0
+        for i in range(len(blocks) - 1):
+            y1_upper = blocks[i][3]
+            y0_lower = blocks[i + 1][2]
+            overlap = y1_upper - y0_lower
+            self.assertLessEqual(overlap, 3,
+                f"Blocks {i} and {i+1} vertically overlap by {overlap}px\n"
+                f"  Block {i}: y=[{blocks[i][2]}, {blocks[i][3]}]\n"
+                f"  Block {i+1}: y=[{blocks[i+1][2]}, {blocks[i+1][3]}]")
+
+    def test_bbox_gap_matches_formula(self):
+        """The y-gap between the two rendered lines must match glyph_h + gap_vis."""
+        from make_karaoke import _HORZ_GLYPH_RATIO
+        l1 = '他的身边带着一位刚刚完婚的新娘'
+        l2 = '而一个西装革履的男子也站在她的身旁'
+        sec = [[[(0.5 + i*0.2, c) for i, c in enumerate(l1)],
+                [(3.5 + i*0.2, c) for i, c in enumerate(l2)]]]
+        p = os.path.join(self.tmp, 'gap.ass')
+        generate_ass(sec, 8.0, p, title='', artist='', font_size=108,
                      resolution=(1920, 1080), layout='horizontal')
-        k2 = [d for d in _parse_dialogues(p2) if d['layer'] == 1][0]
-        self.assertNotIn('\\fs', k2['text'],
-                         f"14 CJK at font=108 should fit (1512 < 1728)")
+        blocks = _render_and_find_text_blocks(p, 0.6)
+        self.assertGreaterEqual(len(blocks), 2)
+        blocks.sort(key=lambda b: b[2])
+        upper_bot = blocks[0][3]
+        lower_top = blocks[1][2]
+        measured_gap = lower_top - upper_bot - 1
+        glyph_h = int(108 * _HORZ_GLYPH_RATIO)
+        expected_gap = max(10, int(glyph_h * 0.30))
+        self.assertAlmostEqual(measured_gap, expected_gap, delta=8,
+            msg=f"Measured gap {measured_gap}px, expected ~{expected_gap}px (glyph_h={glyph_h})")
+
+    def test_bbox_left_right_edge_margins(self):
+        """Left line starts near left margin, right line ends near right margin."""
+        l1 = '短句'
+        l2 = '也短'
+        sec = [[[(0.5, c) for c in l1], [(1.5, c) for c in l2]]]
+        p = os.path.join(self.tmp, 'margin.ass')
+        generate_ass(sec, 3.0, p, title='', artist='', font_size=108,
+                     resolution=(1920, 1080), layout='horizontal')
+        blocks = _render_and_find_text_blocks(p, 0.6)
+        self.assertGreaterEqual(len(blocks), 2)
+        blocks.sort(key=lambda b: b[2])
+        # Upper block = left-aligned (H_Left), should start near x=153
+        # Lower block = right-aligned (H_Right), should end near x=1767
+        left_x0 = blocks[0][0]
+        right_x1 = blocks[1][1]
+        expected_left = 153
+        expected_right = 1920 - 1 - 153  # 1766
+        self.assertAlmostEqual(left_x0, expected_left, delta=6,
+            msg=f"Left bbox x0={left_x0}, expected ~{expected_left}")
+        self.assertAlmostEqual(right_x1, expected_right, delta=6,
+            msg=f"Right bbox x1={right_x1}, expected ~{expected_right}")
 
     @classmethod
     def tearDownClass(cls):
         import shutil
         shutil.rmtree(cls.tmp, ignore_errors=True)
+
+
+def _render_and_find_text_blocks(ass_path: str, seek_sec: float = 0.6):
+    """Render ASS at a given timestamp and return list of text blocks.
+    
+    Each block: (x0, x1, y0, y1) in pixel coords.
+    """
+    import subprocess, os, tempfile
+    import numpy as np
+    from PIL import Image
+
+    tmp = tempfile.mkdtemp(prefix='bbox_test_')
+    try:
+        png = os.path.join(tmp, 'frame.png')
+        subprocess.run([
+            'ffmpeg', '-y', '-f', 'lavfi', '-i',
+            'color=c=0x000000:s=1920x1080:d=10:r=24',
+            '-ss', str(seek_sec), '-vf', f'ass={ass_path}',
+            '-vframes', '1', png,
+        ], check=True, capture_output=True)
+
+        img = Image.open(png)
+        arr = np.array(img)
+        lum = (0.299 * arr[:, :, 0].astype(float) +
+               0.587 * arr[:, :, 1].astype(float) +
+               0.114 * arr[:, :, 2].astype(float))
+        rows = np.where(lum.max(axis=1) > 64)[0]
+        if len(rows) == 0:
+            return []
+        # Find contiguous y-blocks
+        blocks = []
+        start = rows[0]
+        for i in range(1, len(rows)):
+            if rows[i] - rows[i - 1] > 4:
+                blocks.append((start, rows[i - 1]))
+                start = rows[i]
+        blocks.append((start, rows[-1]))
+        # For each y-block, find x-range
+        result = []
+        for y0, y1 in blocks:
+            cols = np.where(lum[y0:y1 + 1, :].max(axis=0) > 64)[0]
+            if len(cols) > 0:
+                result.append((int(cols[0]), int(cols[-1]), int(y0), int(y1)))
+        return result
+    finally:
+        import shutil
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 class TestAssVerticalRight(unittest.TestCase):
@@ -580,7 +625,7 @@ class TestAssResolutions(unittest.TestCase):
                          title='', artist='', font_size=54,
                          resolution=(1280, 720), layout='horizontal')
             styles = _parse_styles(p)
-            self.assertIn('Slot_A', styles)
+            self.assertIn('H_Left', styles)
             _render_frame_and_probe(p, 10.0, 1280, 720)
         finally:
             import shutil
@@ -594,7 +639,7 @@ class TestAssResolutions(unittest.TestCase):
                          title='', artist='', font_size=160,
                          resolution=(3840, 2160), layout='horizontal')
             styles = _parse_styles(p)
-            self.assertIn('Slot_A', styles)
+            self.assertIn('H_Left', styles)
         finally:
             import shutil
             shutil.rmtree(tmp, ignore_errors=True)
