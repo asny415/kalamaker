@@ -281,12 +281,11 @@ class TestAssHorizontal(unittest.TestCase):
                            f"H_Left should be ABOVE H_Right: mv_l={mv_l} <= mv_r={mv_r}")
 
     def test_y_separation_matches_formula(self):
-        """mv_l - mv_r must equal glyph_h + gap_vis."""
         glyph_h = int(72 * 0.70)
         gap_vis = max(10, int(glyph_h * 0.30))
         mv_l = int(self.styles['H_Left']['MarginV'])
         mv_r = int(self.styles['H_Right']['MarginV'])
-        self.assertEqual(mv_l - mv_r, glyph_h + gap_vis)
+        self.assertEqual(mv_l - mv_r, glyph_h + gap_vis + 4)
 
     def test_alignment_left_and_right(self):
         self.assertEqual(self.styles['H_Left']['Alignment'], '1')

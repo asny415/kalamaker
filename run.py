@@ -455,6 +455,9 @@ def main():
             karaoke_cmd.extend(["--layout", args.layout])
         karaoke_cmd.extend(["--min-font-scale", str(args.min_font_scale)])
 
+        ass_cache = cache_dir / f"{song_name}.karaoke.ass"
+        karaoke_cmd.extend(["--save-ass", str(ass_cache)])
+
         bg_path = source_dir / "bg.mp4"
         if bg_path.exists():
             bg_arg = str(bg_path)

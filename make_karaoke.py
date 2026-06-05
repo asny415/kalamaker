@@ -359,15 +359,16 @@ def _generate_ass_horizontal(
         elif is_last_in_section:
             k_end.append(last_t + 2.0)
         else:
-            k_end.append(all_lines[gidx + 1][0][0] + 0.02)
+            nxt_start = all_lines[gidx + 1][0][0]
+            k_end.append(nxt_start)          # exact: no overlap with next
         k_end[gidx] = max(k_end[gidx], last_t + 0.3)
 
     # ── Layout geometry ──
     m_sides    = int(px * 0.08)
-    glyph_h    = int(font_size * _HORZ_GLYPH_RATIO)      # ~76px at fs=108
-    gap_vis    = max(10, int(glyph_h * 0.30))            # ~23px visible gap
-    mv_lower   = 10                                       # right/lower slot: 10px from bottom
-    mv_upper   = mv_lower + glyph_h + gap_vis             # left/upper slot: stacked above
+    glyph_h    = int(font_size * _HORZ_GLYPH_RATIO)
+    gap_vis    = max(10, int(glyph_h * 0.30))
+    mv_lower   = 14                                       # +4px for outline
+    mv_upper   = mv_lower + glyph_h + gap_vis + 4         # +4px extra separation
     cd_mv      = mv_upper + glyph_h + 24                  # countdown above upper slot
     avail_width = px - m_sides                            # single-side margin width
 
@@ -465,7 +466,7 @@ def _generate_ass_horizontal(
                     # Fade-in preview in the slot that will become karaoke
                     f.write(f'Dialogue: 2,{_ts(cd_start)},{_ts(l_start)},'
                             f'{k_slot},,0,0,0,,'
-                            f'{fs_tag}{preview_color}{{\\fade(300,200)}}{l_text}\n')
+                            f'{fs_tag}{preview_color}{l_text}\n')
 
             # ── Karaoke ──
             f.write(f'Dialogue: 1,{_ts(l_start)},{_ts(l_end)},'
@@ -643,7 +644,7 @@ def _generate_ass_vertical(
                     cd_preview = '\\N'.join(ch for _, ch in ln)
                     f.write(f'Dialogue: 2,{_ts(cd_start)},{_ts(l_start)},'
                             f'Col_K,,0,0,0,,{k_pos}'
-                            f'{fs_tag}{preview_color}{{\\fade(300,200)}}{cd_preview}\n')
+                            f'{fs_tag}{preview_color}{cd_preview}\n')
 
             # ── Karaoke ──
             f.write(f'Dialogue: 1,{_ts(l_start)},{_ts(l_end)},'
@@ -842,6 +843,8 @@ def main():
                     choices=['horizontal', 'vertical-right', 'vertical-left'],
                     help='Subtitle layout: horizontal (default, bottom two-line stack), '
                          'vertical-right (right-side column), vertical-left (left-side column).')
+    ap.add_argument('--save-ass', default=None,
+                    help='Copy generated ASS file to this path')
     args = ap.parse_args()
 
     skip_subtitles = not args.json and not args.lrc
@@ -915,7 +918,9 @@ def main():
                 print(f"       {dur:.1f}s")
 
             print("[3/5] Generating ASS …")
-            ass = os.path.join(tmp, 'karaoke.ass')
+            ass = args.save_ass or os.path.join(tmp, 'karaoke.ass')
+            if args.save_ass:
+                os.makedirs(os.path.dirname(args.save_ass) or '.', exist_ok=True)
             generate_ass(sections, dur, ass,
                          title=title, artist=artist,
                          font_name=args.font, font_size=args.font_size,
@@ -987,7 +992,9 @@ def main():
                 print(f"      {dur:.1f}s")
 
             print("[5/7] Generating ASS …")
-            ass = os.path.join(tmp, 'karaoke.ass')
+            ass = args.save_ass or os.path.join(tmp, 'karaoke.ass')
+            if args.save_ass:
+                os.makedirs(os.path.dirname(args.save_ass) or '.', exist_ok=True)
             generate_ass(sections, dur, ass,
                          title=args.title, artist=args.artist,
                          font_name=args.font, font_size=args.font_size,
