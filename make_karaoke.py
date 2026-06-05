@@ -182,20 +182,24 @@ def _scale_font(text: str, base_size: int, avail_width: float,
                 min_scale: float = 0.55) -> int:
     """Return a per-line font size that fits within avail_width.
 
-    Returns base_size when text already fits; otherwise clamps to
-    base_size * min_scale at minimum.
+    Clamps to base_size * min_scale as a floor, but never exceeds
+    what physically fits (screen boundary is always the hard cap).
     """
     est = _estimate_text_width(text, base_size)
     if est <= avail_width:
         return base_size
     needed = int(base_size * avail_width / est)
-    if needed < int(base_size * min_scale):
-        needed = int(base_size * min_scale)
+    min_allowed = int(base_size * min_scale)
+    needed = max(needed, min_allowed)
+    # Hard cap: never exceed what physically fits
+    char_units = _estimate_text_width(text, 1)
+    max_fit = int(avail_width / char_units) if char_units > 0 else base_size
+    needed = min(needed, max_fit)
     return max(needed, 14)
 
 
 def _kf(line: list) -> str:
-    """Build \\kf-tagged ASS text for one line."""
+    """Build \\kf-tagged ASS text for one line (horizontal)."""
     parts = []
     for j, (t, ch) in enumerate(line):
         if j < len(line) - 1:
@@ -205,6 +209,51 @@ def _kf(line: list) -> str:
             dur = max(14, int(round(prev * 100)))
         parts.append(f"{{\\kf{dur}}}{ch}")
     return ''.join(parts)
+
+
+def _kf_vertical(line: list) -> str:
+    """Build \\k-tagged vertical text: characters separated by \\N.
+
+    Uses \\k (smooth sweep) instead of \\kf so the fill sweeps
+    continuously from top to bottom across the whole column,
+    rather than character-by-character from left to right.
+    """
+    parts = []
+    for j, (t, ch) in enumerate(line):
+        if j < len(line) - 1:
+            dur = max(14, int(round((line[j + 1][0] - t) * 100)))
+        else:
+            prev = t - line[j - 1][0] if j > 0 else 0.35
+            dur = max(14, int(round(prev * 100)))
+        parts.append(f"{{\\k{dur}}}{ch}")
+        if j < len(line) - 1:
+            parts.append("\\N")
+    return ''.join(parts)
+
+
+# Measured \\N line-height ratio for Noto Sans CJK HK (per-line, excluding
+# the top/bottom outline/shadows at the column ends).
+_VERT_LINE_HEIGHT_RATIO = 0.95
+_VERT_LINE_OVERHEAD   = 8    # outline(3×2) + shadow(~2) at column tips
+_VERT_BOTTOM_PAD      = 12   # minimum px between last char outline and screen edge
+
+
+def _scale_font_vertical(text: str, base_size: int, avail_height: float,
+                         min_scale: float = 0.55) -> int:
+    """Scale font so vertical column fits within avail_height.
+
+    Clamps to base_size * min_scale but never exceeds what fits.
+    """
+    est = len(text) * base_size * _VERT_LINE_HEIGHT_RATIO + _VERT_LINE_OVERHEAD
+    if est <= avail_height:
+        return base_size
+    needed = int(base_size * avail_height / est)
+    min_allowed = int(base_size * min_scale)
+    needed = max(needed, min_allowed)
+    usable = avail_height - _VERT_LINE_OVERHEAD - _VERT_BOTTOM_PAD
+    max_fit = int(usable / (len(text) * _VERT_LINE_HEIGHT_RATIO)) if len(text) > 0 else base_size
+    needed = min(needed, max_fit)
+    return max(needed, 14)
 
 
 def generate_ass(
@@ -217,63 +266,113 @@ def generate_ass(
     font_size: int = 148,
     resolution: tuple = (1920, 1080),
     min_font_scale: float = 0.55,
+    layout: str = "horizontal",
 ) -> None:
     """
-    Generate ASS with alternating two-line karaoke layout.
+    Generate ASS with karaoke subtitle layout.
 
-    Paragraph vs sentence logic:
-      - Sentences within a paragraph flow continuously — always
-        show current (karaoke) + next (preview).
-      - Between paragraphs the display clears, a countdown runs,
-        and the first line of the next paragraph is previewed.
-      - Within a paragraph, lines alternate left / right so the
-        active line never jumps sides.
+    Layouts:
+      "horizontal"    — two-line bottom stack, current + preview (default)
+      "vertical-right" — vertical column on right side, top → bottom
+      "vertical-left"  — vertical column on left side, top → bottom
 
-    Long lines are automatically scaled down (min_font_scale *
-    font_size) to avoid overflowing the screen.
+    Paragraph boundaries get countdown + fade-in preview.
+    """
+    layout = _normalize_layout(layout)
+
+    if layout in ("vertical-right", "vertical-left"):
+        side = "left" if layout == "vertical-left" else "right"
+        return _generate_ass_vertical(
+            sections, video_duration, output_path,
+            title, artist, font_name, font_size,
+            resolution, min_font_scale, side,
+        )
+
+    # default: horizontal
+    return _generate_ass_horizontal(
+        sections, video_duration, output_path,
+        title, artist, font_name, font_size,
+        resolution, min_font_scale,
+    )
+
+
+def _normalize_layout(raw: str) -> str:
+    """Resolve layout aliases to canonical names."""
+    m = {
+        "horizontal":    "horizontal",
+        "bottom":        "horizontal",
+        "alternating":   "horizontal",
+        "vertical":      "vertical-right",
+        "vertical-right": "vertical-right",
+        "vertical-left":  "vertical-left",
+    }
+    return m.get(raw, "horizontal")
+
+
+# ═══════════════════════════════════════════════════════════
+#  Horizontal layout — two-line bottom stack
+# ═══════════════════════════════════════════════════════════
+
+def _generate_ass_horizontal(
+    sections: list,
+    video_duration: float,
+    output_path: str,
+    title: str,
+    artist: str,
+    font_name: str,
+    font_size: int,
+    resolution: tuple,
+    min_font_scale: float,
+) -> None:
+    """
+    Two-line bottom-stack layout with ALTERNATING position slots.
+
+    Two fixed slots (Upper / Lower) exchange roles every line so that
+    when a preview moves to karaoke it stays in exactly the same slot:
+      Slot A (upper) ─── MarginV ≈ font_size + gap + 10
+      Slot B (lower) ─── MarginV ≈ 10
+
+    Even lines: karaoke = A, preview = B
+    Odd  lines: karaoke = B, preview = A
     """
     px, py = resolution
     all_lines = [ln for sec in sections for ln in sec]
+    n = len(all_lines)
 
-    # Available text width: side margin only applies to ONE side per
-    # alignment (MarginL for left-aligned, MarginR for right-aligned),
-    # so the usable span is px minus a single margin.
-    m_sides  = int(px * 0.08)
-    avail_width = px - m_sides
-
-    # Map global line index → (section_idx, local_idx)
     line_map = []
     for si, sec in enumerate(sections):
         for li in range(len(sec)):
             line_map.append((si, li))
 
-    # ── Compute karaoke end-times ──
-    n = len(all_lines)
+    # ── Karaoke end-times ──
     k_end = []
     for gidx in range(n):
         sec_i, loc_i = line_map[gidx]
         sec = sections[sec_i]
         last_t = sec[loc_i][-1][0]
-
         is_last_in_section = (loc_i == len(sec) - 1)
         is_last_overall   = (gidx == n - 1)
-
         if is_last_overall:
             k_end.append(min(last_t + 4.0, video_duration))
         elif is_last_in_section:
             k_end.append(last_t + 2.0)
         else:
-            nxt_start = all_lines[gidx + 1][0][0]
-            k_end.append(nxt_start + 0.02)
+            k_end.append(all_lines[gidx + 1][0][0] + 0.02)
         k_end[gidx] = max(k_end[gidx], last_t + 0.3)
 
-    # ── Vertical layout ──
-    mv_lower = 10                                      # lower line 10px from screen bottom
-    mv_upper = font_size + 20                          # upper line: 10px gap to lower line top
-    mv_cd_above = mv_upper + font_size + 20            # countdown above upper (left) subtitle
-    mv_cd_side  = mv_lower                              # countdown beside lower (right) subtitle
+    # ── Layout geometry ──
+    gap_lines  = max(0, int(font_size * 0.25))
+    mv_lower  = 10                                     # lower slot: 10px from bottom
+    mv_upper  = mv_lower + font_size + gap_lines        # upper slot: right above
+    cd_mv     = mv_upper + font_size + 22               # countdown: above upper slot
+    avail_width = px * 0.90
+    margin_h = int(px * 0.05)
+
+    karaoke_color   = '{\\c&H0000A5FF&}'
+    preview_color   = '{\\c&H00FFFFFF&}'
 
     with open(output_path, 'w', encoding='utf-8') as f:
+        # ── Header ──
         f.write(
             '[Script Info]\n'
             'Title: Karaoke\n'
@@ -282,9 +381,6 @@ def generate_ass(
             f'PlayResX: {px}\nPlayResY: {py}\n'
             'WrapStyle: 2\nScaledBorderAndShadow: yes\n'
             'YCbCr Matrix: TV.709\n\n'
-        )
-
-        f.write(
             '[V4+ Styles]\n'
             'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, '
             'OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, '
@@ -292,31 +388,25 @@ def generate_ass(
             'Alignment, MarginL, MarginR, MarginV, Encoding\n'
         )
 
+        # Two position-only slots — colour comes from inline tags
+        # Slot_A = upper, Slot_B = lower
         f.write(
-            f'Style: Even_K,{font_name},{font_size},&H0000A5FF,&H00FFFFFF,'
-            f'&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,4,2,'
-            f'1,{m_sides},0,{mv_upper},1\n'
-        )
-        f.write(
-            f'Style: Even_P,{font_name},{font_size},&H00FFFFFF,&H00FFFFFF,'
+            f'Style: Slot_A,{font_name},{font_size},&H0000A5FF,&H00FFFFFF,'
             f'&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,3,1,'
-            f'1,{m_sides},0,{mv_upper},1\n'
+            f'2,{margin_h},{margin_h},{mv_upper},1\n'
         )
         f.write(
-            f'Style: Odd_K,{font_name},{font_size},&H0000A5FF,&H00FFFFFF,'
-            f'&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,4,2,'
-            f'3,0,{m_sides},{mv_lower},1\n'
-        )
-        f.write(
-            f'Style: Odd_P,{font_name},{font_size},&H00FFFFFF,&H00FFFFFF,'
+            f'Style: Slot_B,{font_name},{font_size},&H0000A5FF,&H00FFFFFF,'
             f'&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,3,1,'
-            f'3,0,{m_sides},{mv_lower},1\n'
+            f'2,{margin_h},{margin_h},{mv_lower},1\n'
         )
+        # Countdown
         f.write(
             f'Style: Countdown,{font_name},{font_size + 10},&H0000A5FF,&H00404060,'
             f'&H00000000,&H80000000,1,0,0,0,100,100,4,0,1,4,2,'
-            f'1,{m_sides},0,0,1\n'
+            f'2,{margin_h},{margin_h},{cd_mv},1\n'
         )
+        # Title
         f.write(
             f'Style: Title,{font_name},34,&H00CCCCFF,&H00FFFFFF,'
             f'&H00000000,&H80000000,0,0,0,0,100,100,4,0,1,2,1,'
@@ -327,7 +417,6 @@ def generate_ass(
                 'Format: Layer, Start, End, Style, Name, '
                 'MarginL, MarginR, MarginV, Effect, Text\n')
 
-        # Title
         dt = (f"{title} — {artist}" if title and artist
               else (title or artist))
         if dt:
@@ -343,15 +432,16 @@ def generate_ass(
             l_end = k_end[gidx]
             l_text = ''.join(ch for _, ch in ln)
 
-            # Per-line font scaling for long lines
-            scaled_size = _scale_font(l_text, font_size, avail_width, min_font_scale)
-            fs_tag = f"{{\\fs{scaled_size}}}" if scaled_size != font_size else ""
-
-            is_even = (loc_i % 2 == 0)
-            k_style = 'Even_K' if is_even else 'Odd_K'
-
             is_first_in_section = (loc_i == 0)
             is_last_in_section  = (loc_i == len(sections[sec_i]) - 1)
+            is_even = (loc_i % 2 == 0)
+
+            # Alternating slots: even → karaoke=Slot_A, preview=Slot_B
+            k_slot = 'Slot_A' if is_even else 'Slot_B'
+            p_slot = 'Slot_B' if is_even else 'Slot_A'
+
+            hsize = _scale_font(l_text, font_size, avail_width, min_font_scale)
+            fs_tag = f"{{\\fs{hsize}}}" if hsize != font_size else ""
 
             # ── Countdown ──
             if is_first_in_section:
@@ -359,8 +449,7 @@ def generate_ass(
                     cd_start = max(0.5, l_start - 4.0)
                 else:
                     cd_start = max(k_end[gidx - 1], l_start - 4.0)
-                cd_end = l_start
-                cd_gap = cd_end - cd_start
+                cd_gap = l_start - cd_start
                 if cd_gap >= 0.8:
                     n_dots = 4 if cd_gap >= 2.5 else (3 if cd_gap >= 1.8 else 2)
                     total_cs = max(1, int(round(cd_gap * 100)))
@@ -370,32 +459,217 @@ def generate_ass(
                     for k in range(rem):
                         durs[k] += 1
                     cd_text = ''.join(f"{{\\kf{d}}}●" for d in durs)
-                    # Position countdown relative to upcoming line:
-                    #  left-aligned (even): above the subtitle
-                    #  right-aligned (odd): to the left, same height
-                    cd_mv = mv_cd_above if is_even else mv_cd_side
-                    f.write(f'Dialogue: 0,{_ts(cd_start)},{_ts(cd_end)},'
-                            f'Countdown,,0,0,{cd_mv},,{cd_text}\n')
-                    # Preview the upcoming first line at its actual position
-                    preview_style = 'Even_P' if is_even else 'Odd_P'
+                    f.write(f'Dialogue: 0,{_ts(cd_start)},{_ts(l_start)},'
+                            f'Countdown,,0,0,0,,{cd_text}\n')
+                    # Preview first line faded in, at the slot it will use as karaoke
                     f.write(f'Dialogue: 2,{_ts(cd_start)},{_ts(l_start)},'
-                            f'{preview_style},,0,0,0,,'
-                            f'{fs_tag}{{\\fade(300,200)}}{l_text}\n')
+                            f'{k_slot},,0,0,0,,'
+                            f'{fs_tag}{preview_color}{{\\fade(300,200)}}{l_text}\n')
 
             # ── Karaoke ──
             f.write(f'Dialogue: 1,{_ts(l_start)},{_ts(l_end)},'
-                    f'{k_style},,0,0,0,,{fs_tag}{_kf(ln)}\n')
+                    f'{k_slot},,0,0,0,,{fs_tag}{karaoke_color}{_kf(ln)}\n')
 
             # ── Preview of next line ──
             if not is_last_in_section:
-                next_loc = loc_i + 1
-                next_even = (next_loc % 2 == 0)
-                next_style = 'Even_P' if next_even else 'Odd_P'
                 next_text = ''.join(ch for _, ch in all_lines[gidx + 1])
-                next_scaled = _scale_font(next_text, font_size, avail_width, min_font_scale)
-                next_fs = f"{{\\fs{next_scaled}}}" if next_scaled != font_size else ""
+                nxsz = _scale_font(next_text, font_size, avail_width, min_font_scale)
+                nfs = f"{{\\fs{nxsz}}}" if nxsz != font_size else ""
+                # Next-line preview goes into the OPPOSITE slot — this is also
+                # the slot where the next karaoke line will land (position stable)
                 f.write(f'Dialogue: 2,{_ts(l_start)},{_ts(l_end)},'
-                        f'{next_style},,0,0,0,,{next_fs}{next_text}\n')
+                        f'{p_slot},,0,0,0,,{nfs}{preview_color}{next_text}\n')
+
+
+# ═══════════════════════════════════════════════════════════
+#  Vertical layout — left / right column
+# ═══════════════════════════════════════════════════════════
+
+def _generate_ass_vertical(
+    sections: list,
+    video_duration: float,
+    output_path: str,
+    title: str,
+    artist: str,
+    font_name: str,
+    font_size: int,
+    resolution: tuple,
+    min_font_scale: float,
+    side: str = "right",
+) -> None:
+    """
+    Vertical layout with alternating column slots positioned by \\pos.
+
+    Each dialogue uses explicit \\pos(x, y) so column gaps scale
+    with the per-line font size instead of being fixed in styles.
+    """
+    px, py = resolution
+    all_lines = [ln for sec in sections for ln in sec]
+
+    line_map = []
+    for si, sec in enumerate(sections):
+        for li in range(len(sec)):
+            line_map.append((si, li))
+
+    # ── Karaoke end-times ──
+    n = len(all_lines)
+    k_end = []
+    for gidx in range(n):
+        sec_i, loc_i = line_map[gidx]
+        sec = sections[sec_i]
+        last_t = sec[loc_i][-1][0]
+        is_last_in_section = (loc_i == len(sec) - 1)
+        is_last_overall   = (gidx == n - 1)
+        if is_last_overall:
+            k_end.append(min(last_t + 4.0, video_duration))
+        elif is_last_in_section:
+            k_end.append(last_t + 2.0)
+        else:
+            k_end.append(all_lines[gidx + 1][0][0] + 0.02)
+        k_end[gidx] = max(k_end[gidx], last_t + 0.3)
+
+    # ── Layout geometry ──
+    is_right = (side == "right")
+    align    = 9 if is_right else 7
+    side_margin = int(px * 0.06)
+    top_margin  = int(py * 0.08)
+    avail_height = py - top_margin - 30
+
+    karaoke_color = '{\\c&H0000A5FF&}'
+    preview_color = '{\\c&H00FFFFFF&}'
+
+    with open(output_path, 'w', encoding='utf-8') as f:
+        f.write(
+            '[Script Info]\n'
+            'Title: Karaoke\n'
+            'ScriptType: v4.00+\n'
+            'PlayDepth: 0\n'
+            f'PlayResX: {px}\nPlayResY: {py}\n'
+            'WrapStyle: 2\nScaledBorderAndShadow: yes\n'
+            'YCbCr Matrix: TV.709\n\n'
+            '[V4+ Styles]\n'
+            'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, '
+            'OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, '
+            'ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, '
+            'Alignment, MarginL, MarginR, MarginV, Encoding\n'
+        )
+
+        # Styles for font/colour only — positioning is done by \\pos in each dialogue
+        f.write(
+            f'Style: Col_K,{font_name},{font_size},&H0000A5FF,&H00FFFFFF,'
+            f'&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,3,1,'
+            f'{align},0,0,0,1\n'
+        )
+        f.write(
+            f'Style: Col_P,{font_name},{int(font_size * 0.75)},&H00606060,&H00404040,'
+            f'&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,2,1,'
+            f'{align},0,0,0,1\n'
+        )
+        f.write(
+            f'Style: Col_CD,{font_name},{font_size + 10},&H0000A5FF,&H00404060,'
+            f'&H00000000,&H80000000,1,0,0,0,100,100,4,0,1,4,2,'
+            f'{align},0,0,0,1\n'
+        )
+        # Title
+        f.write(
+            f'Style: Title,{font_name},34,&H00CCCCFF,&H00FFFFFF,'
+            f'&H00000000,&H80000000,0,0,0,0,100,100,4,0,1,2,1,'
+            f'8,10,10,30,1\n'
+        )
+
+        f.write('\n[Events]\n'
+                'Format: Layer, Start, End, Style, Name, '
+                'MarginL, MarginR, MarginV, Effect, Text\n')
+
+        dt = (f"{title} — {artist}" if title and artist
+              else (title or artist))
+        if dt:
+            te = min(7.0, video_duration * 0.1, video_duration)
+            f.write(f'Dialogue: 0,{_ts(0.5)},{_ts(te)},Title,,0,0,0,,'
+                    f'{{\\fade(600,800)}}{dt}\n')
+
+        # ── Lyrics ──
+        for gidx in range(n):
+            sec_i, loc_i = line_map[gidx]
+            ln = all_lines[gidx]
+            l_start = ln[0][0]
+            l_end = k_end[gidx]
+            l_text = ''.join(ch for _, ch in ln)
+
+            is_first_in_section = (loc_i == 0)
+            is_last_in_section  = (loc_i == len(sections[sec_i]) - 1)
+            is_even = (loc_i % 2 == 0)
+
+            # Font scaling
+            vsize = _scale_font_vertical(l_text, font_size, avail_height, min_font_scale)
+            fs_tag = f"{{\\fs{vsize}}}" if vsize != font_size else ""
+
+            # Column x-positions scaled to actual font size
+            col_gap = max(2, int(vsize * 0.5))
+            if is_right:
+                near_x = px - side_margin
+                far_x  = px - side_margin - vsize - col_gap
+                cd_x   = px - side_margin - 2 * (vsize + col_gap)
+            else:
+                near_x = side_margin
+                far_x  = side_margin + vsize + col_gap
+                cd_x   = side_margin + 2 * (vsize + col_gap)
+
+            # Alternating slot → position assignment
+            if is_even:
+                k_pos = f"{{\\pos({near_x},{top_margin})}}"
+            else:
+                k_pos = f"{{\\pos({far_x},{top_margin})}}"
+            cd_pos = f"{{\\pos({cd_x},{top_margin})}}"
+
+            # ── Countdown ──
+            if is_first_in_section:
+                if gidx == 0:
+                    cd_start = max(0.5, l_start - 4.0)
+                else:
+                    cd_start = max(k_end[gidx - 1], l_start - 4.0)
+                cd_gap = l_start - cd_start
+                if cd_gap >= 0.8:
+                    n_dots = 4 if cd_gap >= 2.5 else (3 if cd_gap >= 1.8 else 2)
+                    total_cs = max(1, int(round(cd_gap * 100)))
+                    dot_dur = total_cs // n_dots
+                    rem = total_cs - dot_dur * n_dots
+                    durs = [dot_dur] * n_dots
+                    for k in range(rem):
+                        durs[k] += 1
+                    cd_text_vert = '\\N'.join(f"{{\\kf{d}}}●" for d in durs)
+                    f.write(f'Dialogue: 0,{_ts(cd_start)},{_ts(l_start)},'
+                            f'Col_CD,,0,0,0,,{cd_pos}{cd_text_vert}\n')
+                    # Preview first line in its future karaoke position
+                    cd_preview = '\\N'.join(ch for _, ch in ln)
+                    f.write(f'Dialogue: 2,{_ts(cd_start)},{_ts(l_start)},'
+                            f'Col_K,,0,0,0,,{k_pos}'
+                            f'{fs_tag}{preview_color}{{\\fade(300,200)}}{cd_preview}\n')
+
+            # ── Karaoke ──
+            f.write(f'Dialogue: 1,{_ts(l_start)},{_ts(l_end)},'
+                    f'Col_K,,0,0,0,,{k_pos}{fs_tag}{karaoke_color}{_kf_vertical(ln)}\n')
+
+            # ── Preview of next line ──
+            if not is_last_in_section:
+                next_text = ''.join(ch for _, ch in all_lines[gidx + 1])
+                # Position: use next line's *karaoke* font (will match when promoted)
+                nk_vsize = _scale_font_vertical(next_text, font_size, avail_height, min_font_scale)
+                nk_gap = max(2, int(nk_vsize * 0.5))
+                if is_right:
+                    nk_near_x = px - side_margin
+                    nk_far_x  = px - side_margin - nk_vsize - nk_gap
+                else:
+                    nk_near_x = side_margin
+                    nk_far_x  = side_margin + nk_vsize + nk_gap
+                n_p_pos = f"{{\\pos({(nk_far_x if is_even else nk_near_x)},{top_margin})}}"
+                # Rendering: use preview font size
+                next_base = int(font_size * 0.75)
+                nvsize = _scale_font_vertical(next_text, next_base, avail_height, min_font_scale)
+                nfs = f"{{\\fs{nvsize}}}" if nvsize != next_base else ""
+                next_vert = '\\N'.join(ch for _, ch in all_lines[gidx + 1])
+                f.write(f'Dialogue: 2,{_ts(l_start)},{_ts(l_end)},'
+                        f'Col_P,,0,0,0,,{n_p_pos}{nfs}{preview_color}{next_vert}\n')
 
 
 # ═══════════════════════════════════════════════════════════
@@ -565,6 +839,10 @@ def main():
                     help='Minimum font scale for long lines (0.0-1.0, default 0.55). '
                          'Lines too wide for screen are scaled down but not below '
                          'font_size * min_font_scale.')
+    ap.add_argument('--layout', default='horizontal',
+                    choices=['horizontal', 'vertical-right', 'vertical-left'],
+                    help='Subtitle layout: horizontal (default, bottom two-line stack), '
+                         'vertical-right (right-side column), vertical-left (left-side column).')
     args = ap.parse_args()
 
     skip_subtitles = not args.json and not args.lrc
@@ -643,7 +921,8 @@ def main():
                          title=title, artist=artist,
                          font_name=args.font, font_size=args.font_size,
                          resolution=(w, h),
-                         min_font_scale=args.min_font_scale)
+                         min_font_scale=args.min_font_scale,
+                         layout=args.layout)
 
             print("[4/5] Background video …")
             bg = os.path.join(tmp, 'bg.mp4')
@@ -714,7 +993,8 @@ def main():
                          title=args.title, artist=args.artist,
                          font_name=args.font, font_size=args.font_size,
                          resolution=(w, h),
-                         min_font_scale=args.min_font_scale)
+                         min_font_scale=args.min_font_scale,
+                         layout=args.layout)
 
             print("[6/7] Background video …")
             bg = os.path.join(tmp, 'bg.mp4')

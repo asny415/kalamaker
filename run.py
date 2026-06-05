@@ -195,6 +195,12 @@ def main():
                     help="歌词对齐使用 raw_vocals.mp3（一阶段分离后含和声的人声）")
     ap.add_argument("--crf", type=int, default=23,
                     help="视频质量 CRF (0=无损, 23=默认, 28=更小体积) (默认: 23)")
+    ap.add_argument("--layout", default="horizontal",
+                    choices=["horizontal", "vertical-right", "vertical-left"],
+                    help="字幕布局: horizontal (默认, 底部两行堆叠), "
+                         "vertical-right (右侧竖列), vertical-left (左侧竖列)")
+    ap.add_argument("--min-font-scale", type=float, default=0.55,
+                    help="长行最小字号缩放比例 (0.0-1.0, 默认 0.55)")
     args = ap.parse_args()
 
     # ── Validate inputs ──
@@ -445,6 +451,9 @@ def main():
 
         if args.keep_temp:
             karaoke_cmd.append("--keep-temp")
+        if args.layout != "horizontal":
+            karaoke_cmd.extend(["--layout", args.layout])
+        karaoke_cmd.extend(["--min-font-scale", str(args.min_font_scale)])
 
         bg_path = source_dir / "bg.mp4"
         if bg_path.exists():
