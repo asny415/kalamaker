@@ -202,16 +202,16 @@ class TestScaleFontVertical(unittest.TestCase):
         self.assertGreaterEqual(result, 55)
 
     def test_min_scale(self):
-        # est = 20*100*0.95+8 = 1908 > 800 → scale
-        # needed = int(100*800/1908) = 41, min=55 → 55
-        # max_fit = int((800-8-12)/(20*0.95)) = int(780/19) = 41
+        # est = 20*100*0.95+10 = 1910 > 800 → scale
+        # needed = int(100*800/1910) = 41, min=55 → 55
+        # max_fit = int((800-10-18)/(20*0.95)) = int(772/19) = 40
+        # min(55, 40) = 40
         result = _scale_font_vertical('一' * 20, 100, 800, min_scale=0.55)
-        self.assertEqual(result, 41)
+        self.assertEqual(result, 40)
 
     def test_hard_cap_prevents_overflow(self):
         result = _scale_font_vertical('一' * 20, 100, 800, min_scale=0.9)
-        # 20 * result * 0.95 + 8 must not exceed 800
-        self.assertLessEqual(20 * result * 0.95 + 8, 800 - 12 + 1)
+        self.assertLessEqual(20 * result * 0.95 + 10, 800 - 18 + 1)
 
 
 class TestKf(unittest.TestCase):
@@ -282,7 +282,7 @@ class TestAssHorizontal(unittest.TestCase):
         gap_vis = max(10, int(glyph_h * 0.30))
         mv_l = int(self.styles['H_Left']['MarginV'])
         mv_r = int(self.styles['H_Right']['MarginV'])
-        self.assertEqual(mv_l - mv_r, glyph_h + gap_vis + 4)
+        self.assertEqual(mv_l - mv_r, glyph_h + gap_vis)
 
     def test_alignment_left_and_right(self):
         self.assertEqual(self.styles['H_Left']['Alignment'], '1')
@@ -315,9 +315,19 @@ class TestAssHorizontal(unittest.TestCase):
     def test_ass_syntax_valid(self):
         _render_frame_and_probe(self.ass_path, 10.0, 640, 360)
 
-    # ═══════════════════════════════════════════════════════════════
-    #  RENDERED BOUNDING-BOX TESTS
-    # ═══════════════════════════════════════════════════════════════
+    def test_countdown_spacing_matches_cd_font(self):
+        """Gap from countdown bottom to H_Left top = cd_gap (based on 80% font)."""
+        from make_karaoke import _HORZ_GLYPH_RATIO
+        mv_l = int(self.styles['H_Left']['MarginV'])
+        mv_c = int(self.styles['Countdown']['MarginV'])
+        glyph_h = int(72 * _HORZ_GLYPH_RATIO)
+        cd_glyph_h = int(int(72 * 0.80) * _HORZ_GLYPH_RATIO)
+        cd_gap = max(8, int(cd_glyph_h * 0.30))
+        # cd_mv = mv_upper + glyph_h + cd_gap
+        expected = mv_l + glyph_h + cd_gap
+        self.assertEqual(mv_c, expected,
+            f"Countdown MarginV={mv_c}, expected {expected} "
+            f"(mv_l={mv_l}+gh={glyph_h}-cd_gap={cd_gap})")
 
     def test_bbox_two_lines_no_vertical_overlap(self):
         """Rendered left line and right line must NOT have overlapping y-ranges."""
@@ -456,7 +466,7 @@ class TestAssVerticalRight(unittest.TestCase):
             self.assertIn(s, self.styles, f"Missing style: {s}")
 
     def test_no_old_styles(self):
-        for s in ['Col_Top', 'Col_Bot', 'Col_Near', 'Col_Far']:
+        for s in ['Col_Near', 'Col_Far', 'VCountdown', 'Vert_K', 'Vert_P', 'Vert_N', 'Col_Top', 'Col_Bot']:
             self.assertNotIn(s, self.styles, f"Old style leaked: {s}")
 
     def test_anchor_is_top_right(self):
@@ -551,7 +561,7 @@ class TestAssVerticalRight(unittest.TestCase):
         fs_m = re.search(r'\\fs(\d+)', k[0]['text'])
         self.assertIsNotNone(fs_m)
         fs_val = int(fs_m.group(1))
-        col_h = 20 * fs_val * 0.95 + 8
+        col_h = 20 * fs_val * 0.95 + 10
         # avail = py - top_margin - bot_margin = 1080-86-14=980 for even lines
         self.assertLessEqual(col_h, 980 + 2)
         self.assertLessEqual(col_h, 964 + 2,

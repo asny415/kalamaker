@@ -367,10 +367,13 @@ def _generate_ass_horizontal(
     m_sides    = int(px * 0.08)
     glyph_h    = int(font_size * _HORZ_GLYPH_RATIO)
     gap_vis    = max(10, int(glyph_h * 0.30))
-    mv_lower   = 14                                       # +4px for outline
-    mv_upper   = mv_lower + glyph_h + gap_vis + 4         # +4px extra separation
-    cd_mv      = mv_upper + glyph_h + 24                  # countdown above upper slot
-    avail_width = px - m_sides                            # single-side margin width
+    mv_lower   = 14
+    mv_upper   = mv_lower + glyph_h + gap_vis
+    cd_fs      = int(font_size * 0.80)
+    cd_glyph_h = int(cd_fs * _HORZ_GLYPH_RATIO)
+    cd_gap     = max(8, int(cd_glyph_h * 0.30))            # gap based on countdown font
+    cd_mv      = mv_upper + glyph_h + cd_gap
+    avail_width = px - m_sides
 
     karaoke_color = '{\\c&H0000A5FF&}'
     preview_color = '{\\c&H00FFFFFF&}'
@@ -403,11 +406,11 @@ def _generate_ass_horizontal(
             f'&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,3,1,'
             f'3,0,{m_sides},{mv_lower},1\n'
         )
-        # Countdown — centered above upper slot
+        # Countdown — above first line, left-aligned, 80% font size
         f.write(
-            f'Style: Countdown,{font_name},{font_size + 10},&H0000A5FF,&H00404060,'
+            f'Style: Countdown,{font_name},{cd_fs},&H0000A5FF,&H00404060,'
             f'&H00000000,&H80000000,1,0,0,0,100,100,4,0,1,4,2,'
-            f'2,{m_sides},{m_sides},{cd_mv},1\n'
+            f'1,{m_sides},0,{cd_mv},1\n'
         )
         # Title
         f.write(
@@ -574,12 +577,6 @@ def _generate_ass_vertical(
             f'{top_align},0,0,0,1\n'
         )
 
-        # Col_Top — top-anchored (even lines)
-        f.write(
-            f'Style: Col_Top,{font_name},{font_size},&H0000A5FF,&H00FFFFFF,'
-            f'&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,3,1,'
-            f'{top_align},0,0,0,1\n'
-        )
         # Col_P — preview (smaller, for next-line)
         f.write(
             f'Style: Col_P,{font_name},{int(font_size * 0.75)},&H00606060,&H00404040,'
@@ -587,7 +584,7 @@ def _generate_ass_vertical(
             f'{top_align},0,0,0,1\n'
         )
         f.write(
-            f'Style: Col_CD,{font_name},{font_size + 10},&H0000A5FF,&H00404060,'
+            f'Style: Col_CD,{font_name},{int(font_size * 0.80)},&H0000A5FF,&H00404060,'
             f'&H00000000,&H80000000,1,0,0,0,100,100,4,0,1,4,2,'
             f'{top_align},0,0,0,1\n'
         )
@@ -626,25 +623,28 @@ def _generate_ass_vertical(
             vsize = _scale_font_vertical(l_text, font_size, slot_avail, min_font_scale)
             fs_tag = f"{{\\fs{vsize}}}" if vsize != font_size else ""
 
-            # Column x-positions scaled to actual font size
+            # Column x-positions
             col_gap = max(2, int(vsize * 0.5))
+            cd_fs_actual = int(font_size * 0.80)
+            cd_gap = max(2, int(cd_fs_actual * 0.5))
             if is_right:
                 near_x = px - side_margin
                 far_x  = px - side_margin - vsize - col_gap
-                cd_x   = px - side_margin - 2 * (vsize + col_gap)
+                cd_x   = px - side_margin - cd_fs_actual - cd_gap
             else:
                 near_x = side_margin
                 far_x  = side_margin + vsize + col_gap
-                cd_x   = side_margin + 2 * (vsize + col_gap)
+                cd_x   = side_margin - cd_fs_actual - cd_gap
 
-            # Slot style and y-position: both top-aligned, y-offset distinguishes upper/lower
+            cd_pos = f"{{\\pos({cd_x},{top_margin})}}"
+
+            # Slot assignment: even lines use near_x, odd lines use far_x
             if is_even:
                 k_y = top_margin
+                k_pos = f"{{\\pos({near_x},{k_y})}}"
             else:
                 k_y = top_margin + vert_shift
-
-            k_pos = f"{{\\pos({near_x},{k_y})}}" if is_even else f"{{\\pos({far_x},{k_y})}}"
-            cd_pos = f"{{\\pos({cd_x},{top_margin})}}"
+                k_pos = f"{{\\pos({far_x},{k_y})}}"
 
             # ── Countdown ──
             if is_first_in_section:
