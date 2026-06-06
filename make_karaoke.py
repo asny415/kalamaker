@@ -212,11 +212,11 @@ def _kf(line: list) -> str:
 
 
 def _kf_vertical(line: list) -> str:
-    """Build \\k-tagged vertical text: characters separated by \\N.
+    """Build \\kf-tagged vertical text: characters separated by \\N.
 
-    Uses \\k (smooth sweep) instead of \\kf so the fill sweeps
-    continuously from top to bottom across the whole column,
-    rather than character-by-character from left to right.
+    Uses \\kf (per-character smooth fill) — each character fills
+    progressively, and the vertical \\N layout makes the overall
+    progression top-to-bottom.
     """
     parts = []
     for j, (t, ch) in enumerate(line):
@@ -225,7 +225,7 @@ def _kf_vertical(line: list) -> str:
         else:
             prev = t - line[j - 1][0] if j > 0 else 0.35
             dur = max(14, int(round(prev * 100)))
-        parts.append(f"{{\\k{dur}}}{ch}")
+        parts.append(f"{{\\kf{dur}}}{ch}")
         if j < len(line) - 1:
             parts.append("\\N")
     return ''.join(parts)

@@ -238,10 +238,7 @@ class TestKfVertical(unittest.TestCase):
     def test_two_chars(self):
         line = [(0.5, 'A'), (0.7, 'B')]
         result = _kf_vertical(line)
-        # Uses \k (smooth sweep) for vertical
-        self.assertIn('\\k', result)
-        self.assertNotIn('\\kf', result)
-        # Must have \N between chars
+        self.assertIn('\\kf', result)
         self.assertIn('\\N', result)
 
     def test_no_trailing_newline(self):
@@ -487,11 +484,10 @@ class TestAssVerticalRight(unittest.TestCase):
             if d['layer'] == 1:
                 self.assertIn('\\N', d['text'])
 
-    def test_vertical_karaoke_uses_backslash_k(self):
+    def test_vertical_karaoke_uses_backslash_kf(self):
         for d in self.dialogues:
             if d['layer'] == 1:
-                self.assertNotIn('\\kf', d['text'])
-                self.assertIn('\\k', d['text'])
+                self.assertIn('\\kf', d['text'])
 
     def test_preview_stays_in_same_column_when_promoted(self):
         """The \\pos x-coordinate for preview and subsequent karaoke must match."""
