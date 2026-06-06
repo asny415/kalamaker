@@ -459,17 +459,22 @@ class TestAssVerticalRight(unittest.TestCase):
             self.assertIn(s, self.styles, f"Missing style: {s}")
 
     def test_no_old_styles(self):
-        for s in ['Col_Near', 'Col_Far', 'VCountdown', 'Vert_K', 'Vert_P', 'Vert_N']:
+        for s in ['Col_Top', 'Col_Bot', 'Col_Near', 'Col_Far']:
             self.assertNotIn(s, self.styles, f"Old style leaked: {s}")
 
+    def test_anchor_is_top_right(self):
+        self.assertEqual(self.styles['Col_K']['Alignment'], '9')
+
     def test_styles_have_zero_margins(self):
-        """Position comes from \\pos tags, not margins."""
         self.assertEqual(self.styles['Col_K']['MarginL'], '0')
         self.assertEqual(self.styles['Col_K']['MarginR'], '0')
         self.assertEqual(self.styles['Col_K']['MarginV'], '0')
 
     def test_anchor_is_top_right(self):
-        self.assertEqual(self.styles['Col_K']['Alignment'], '9')
+        self.assertEqual(self.styles['Col_Top']['Alignment'], '9')
+
+    def test_col_bot_bottom_right(self):
+        self.assertEqual(self.styles['Col_Bot']['Alignment'], '3')
 
     def test_every_dialogue_has_pos_tag(self):
         for d in self.dialogues:
@@ -541,7 +546,6 @@ class TestAssVerticalRight(unittest.TestCase):
     def test_scaled_font_never_overflows(self):
         """Even with min_scale, the hard cap must prevent overflow."""
         p = os.path.join(self.tmp, 'no_overflow_v.ass')
-        # 20 chars at font=72: 20*72*1.45=2088 > avail=964
         long_sec = [[[(0.5 + i*0.2, '字') for i in range(20)], [(5.0, '短')]]]
         generate_ass(long_sec, 7.0, p,
                      title='', artist='', font_size=72,
@@ -551,9 +555,9 @@ class TestAssVerticalRight(unittest.TestCase):
         fs_m = re.search(r'\\fs(\d+)', k[0]['text'])
         self.assertIsNotNone(fs_m)
         fs_val = int(fs_m.group(1))
-        # visual height = 20 * fs * 0.95 + 8, must fit within 964 with bottom pad
         col_h = 20 * fs_val * 0.95 + 8
-        self.assertLessEqual(col_h, 964 - 12 + 2)
+        # avail = py - top_margin - bot_margin = 1080-86-14=980 for even lines
+        self.assertLessEqual(col_h, 980 + 2)
         self.assertLessEqual(col_h, 964 + 2,
             f"Font {fs_val} → column height {col_h:.0f}px > 964px (overflow!)")
 

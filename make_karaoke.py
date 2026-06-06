@@ -234,8 +234,8 @@ def _kf_vertical(line: list) -> str:
 # Measured \\N line-height ratio for Noto Sans CJK HK (per-line, excluding
 # the top/bottom outline/shadows at the column ends).
 _VERT_LINE_HEIGHT_RATIO = 0.95
-_VERT_LINE_OVERHEAD   = 8    # outline(3×2) + shadow(~2) at column tips
-_VERT_BOTTOM_PAD      = 12   # minimum px between last char outline and screen edge
+_VERT_LINE_OVERHEAD   = 10   # outline(3×2) + shadow(~4) at column tips
+_VERT_BOTTOM_PAD      = 18   # minimum px between last char outline and screen edge
 
 # Measured glyph-to-fontsize ratio for Noto Sans CJK HK in libass/ffmpeg.
 # A CJK character at font_size=N actually renders at ~N*0.639 px
@@ -525,15 +525,18 @@ def _generate_ass_vertical(
         elif is_last_in_section:
             k_end.append(last_t + 2.0)
         else:
-            k_end.append(all_lines[gidx + 1][0][0] + 0.02)
+            k_end.append(all_lines[gidx + 1][0][0])          # exact: no overlap
         k_end[gidx] = max(k_end[gidx], last_t + 0.3)
 
     # ── Layout geometry ──
-    is_right = (side == "right")
-    align    = 9 if is_right else 7
+    is_right    = (side == "right")
+    top_align   = 9 if is_right else 7                       # top-right / top-left
     side_margin = int(px * 0.06)
     top_margin  = int(py * 0.08)
-    avail_height = py - top_margin - 30
+    bot_margin  = 14
+    vert_shift  = max(20, int(font_size * 0.5))              # y-offset for odd (lower) lines
+    avail_top   = py - top_margin - bot_margin                # even lines: full height
+    avail_bot   = avail_top - vert_shift                      # odd lines: offset by shift
 
     karaoke_color = '{\\c&H0000A5FF&}'
     preview_color = '{\\c&H00FFFFFF&}'
@@ -554,21 +557,39 @@ def _generate_ass_vertical(
             'Alignment, MarginL, MarginR, MarginV, Encoding\n'
         )
 
-        # Styles for font/colour only — positioning is done by \\pos in each dialogue
+        # All columns use top-alignment — y-offset in \\pos controls position
         f.write(
             f'Style: Col_K,{font_name},{font_size},&H0000A5FF,&H00FFFFFF,'
             f'&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,3,1,'
-            f'{align},0,0,0,1\n'
+            f'{top_align},0,0,0,1\n'
         )
         f.write(
             f'Style: Col_P,{font_name},{int(font_size * 0.75)},&H00606060,&H00404040,'
             f'&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,2,1,'
-            f'{align},0,0,0,1\n'
+            f'{top_align},0,0,0,1\n'
         )
         f.write(
             f'Style: Col_CD,{font_name},{font_size + 10},&H0000A5FF,&H00404060,'
             f'&H00000000,&H80000000,1,0,0,0,100,100,4,0,1,4,2,'
-            f'{align},0,0,0,1\n'
+            f'{top_align},0,0,0,1\n'
+        )
+
+        # Col_Top — top-anchored (even lines)
+        f.write(
+            f'Style: Col_Top,{font_name},{font_size},&H0000A5FF,&H00FFFFFF,'
+            f'&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,3,1,'
+            f'{top_align},0,0,0,1\n'
+        )
+        # Col_P — preview (smaller, for next-line)
+        f.write(
+            f'Style: Col_P,{font_name},{int(font_size * 0.75)},&H00606060,&H00404040,'
+            f'&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,2,1,'
+            f'{top_align},0,0,0,1\n'
+        )
+        f.write(
+            f'Style: Col_CD,{font_name},{font_size + 10},&H0000A5FF,&H00404060,'
+            f'&H00000000,&H80000000,1,0,0,0,100,100,4,0,1,4,2,'
+            f'{top_align},0,0,0,1\n'
         )
         # Title
         f.write(
@@ -600,8 +621,9 @@ def _generate_ass_vertical(
             is_last_in_section  = (loc_i == len(sections[sec_i]) - 1)
             is_even = (loc_i % 2 == 0)
 
-            # Font scaling
-            vsize = _scale_font_vertical(l_text, font_size, avail_height, min_font_scale)
+            # Font scaling: use per-slot available height
+            slot_avail = avail_top if is_even else avail_bot
+            vsize = _scale_font_vertical(l_text, font_size, slot_avail, min_font_scale)
             fs_tag = f"{{\\fs{vsize}}}" if vsize != font_size else ""
 
             # Column x-positions scaled to actual font size
@@ -615,11 +637,13 @@ def _generate_ass_vertical(
                 far_x  = side_margin + vsize + col_gap
                 cd_x   = side_margin + 2 * (vsize + col_gap)
 
-            # Alternating slot → position assignment
+            # Slot style and y-position: both top-aligned, y-offset distinguishes upper/lower
             if is_even:
-                k_pos = f"{{\\pos({near_x},{top_margin})}}"
+                k_y = top_margin
             else:
-                k_pos = f"{{\\pos({far_x},{top_margin})}}"
+                k_y = top_margin + vert_shift
+
+            k_pos = f"{{\\pos({near_x},{k_y})}}" if is_even else f"{{\\pos({far_x},{k_y})}}"
             cd_pos = f"{{\\pos({cd_x},{top_margin})}}"
 
             # ── Countdown ──
@@ -640,7 +664,6 @@ def _generate_ass_vertical(
                     cd_text_vert = '\\N'.join(f"{{\\kf{d}}}●" for d in durs)
                     f.write(f'Dialogue: 0,{_ts(cd_start)},{_ts(l_start)},'
                             f'Col_CD,,0,0,0,,{cd_pos}{cd_text_vert}\n')
-                    # Preview first line in its future karaoke position
                     cd_preview = '\\N'.join(ch for _, ch in ln)
                     f.write(f'Dialogue: 2,{_ts(cd_start)},{_ts(l_start)},'
                             f'Col_K,,0,0,0,,{k_pos}'
@@ -653,19 +676,21 @@ def _generate_ass_vertical(
             # ── Preview of next line ──
             if not is_last_in_section:
                 next_text = ''.join(ch for _, ch in all_lines[gidx + 1])
-                # Position: use next line's *karaoke* font (will match when promoted)
-                nk_vsize = _scale_font_vertical(next_text, font_size, avail_height, min_font_scale)
+                next_is_even = ((loc_i + 1) % 2 == 0)
+                next_avail = avail_top if next_is_even else avail_bot
+                nk_vsize = _scale_font_vertical(next_text, font_size, next_avail, min_font_scale)
                 nk_gap = max(2, int(nk_vsize * 0.5))
                 if is_right:
-                    nk_near_x = px - side_margin
-                    nk_far_x  = px - side_margin - nk_vsize - nk_gap
+                    n_near_x = px - side_margin
+                    n_far_x  = px - side_margin - nk_vsize - nk_gap
                 else:
-                    nk_near_x = side_margin
-                    nk_far_x  = side_margin + nk_vsize + nk_gap
-                n_p_pos = f"{{\\pos({(nk_far_x if is_even else nk_near_x)},{top_margin})}}"
-                # Rendering: use preview font size
+                    n_near_x = side_margin
+                    n_far_x  = side_margin + nk_vsize + nk_gap
+                n_p_y = top_margin if next_is_even else top_margin + vert_shift
+                n_p_x = n_near_x if next_is_even else n_far_x
+                n_p_pos = f"{{\\pos({n_p_x},{n_p_y})}}"
                 next_base = int(font_size * 0.75)
-                nvsize = _scale_font_vertical(next_text, next_base, avail_height, min_font_scale)
+                nvsize = _scale_font_vertical(next_text, next_base, next_avail, min_font_scale)
                 nfs = f"{{\\fs{nvsize}}}" if nvsize != next_base else ""
                 next_vert = '\\N'.join(ch for _, ch in all_lines[gidx + 1])
                 f.write(f'Dialogue: 2,{_ts(l_start)},{_ts(l_end)},'
