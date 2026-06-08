@@ -103,18 +103,23 @@ def get_audio_duration(path: Path) -> float:
     return float(result.stdout.strip())
 
 
-def get_integrated_lufs(path: Path) -> float | None:
-    """Measure integrated loudness (LUFS) of an audio file via ffmpeg ebur128."""
+def get_segment_lufs(path: Path, start: float, duration: float) -> float | None:
+    """Measure integrated LUFS of a sub-segment (start → start+duration)."""
+    if duration <= 0.05:
+        return None
     try:
         result = subprocess.run(
-            ["ffmpeg", "-v", "error", "-i", str(path),
+            ["ffmpeg", "-v", "info", "-nostats",
+             "-i", str(path), "-ss", str(start), "-t", str(duration),
              "-af", "ebur128=peak=true", "-f", "null", "-"],
-            capture_output=True, text=True, timeout=120,
+            capture_output=True, text=True, timeout=30,
         )
         for line in (result.stderr or "").splitlines():
             m = re.search(r'I:\s+([-\d.]+)\s+LUFS', line)
             if m:
-                return float(m.group(1))
+                val = float(m.group(1))
+                if val > -60:   # skip placeholder values from silence
+                    return val
     except (subprocess.TimeoutExpired, ValueError):
         pass
     return None
@@ -122,19 +127,21 @@ def get_integrated_lufs(path: Path) -> float | None:
 
 def apply_keep_segments(original: Path, accomp: Path, output: Path,
                         keep_before: float | None, keep_after: float | None,
-                        fade: float = 0.005, match_loudness: bool = True):
+                        fade: float = 0.0, match_loudness: bool = True):
     """
     Replace time ranges in accompaniment with original audio.
 
-    Uses ffmpeg concat (no overlap, zero timing drift) with tiny edge fades
-    to prevent clicks at splice points. Karaoke timing is strictly preserved.
+    Uses ffmpeg concat (zero timing drift). Loudness is matched locally at
+    each splice boundary (±0.5s) so transitions are volume-smooth without
+    any crossfade overlap that would shift timing.
 
     keep_before: keep original from 0 → keep_before (seconds)
     keep_after:  keep original from keep_after → end (seconds)
-    fade:        fade-in/out duration at each splice boundary (seconds)
-    match_loudness: compensate LUFS difference between sources
+    fade:        edge fade duration at splice points (0 = hard cut)
+    match_loudness: locally match loudness across splice boundaries
     """
     duration = get_audio_duration(original)
+    WINDOW = 0.5  # seconds to sample on each side of a splice
 
     b = max(0.0, keep_before) if keep_before else 0.0
     a = min(max(0.0, keep_after), duration) if keep_after else duration
@@ -142,34 +149,46 @@ def apply_keep_segments(original: Path, accomp: Path, output: Path,
     if b > a:
         b = a  # full song is original
 
-    pieces: list[tuple[float, float, Path]] = []
+    pieces: list[tuple[float, float, Path, float]] = []
     if b > 0:
-        pieces.append((0, b, original))
+        pieces.append((0, b, original, 0.0))
     if b < a:
-        pieces.append((b, a, accomp))
+        pieces.append((b, a, accomp, 0.0))  # gain will be filled below
     if a < duration - 0.01:
-        pieces.append((a, duration, original))
+        pieces.append((a, duration, original, 0.0))
 
     if len(pieces) == 1:
         shutil.copy2(pieces[0][2], output)
         return True
 
-    # ── Loudness matching ──
-    gain_db = 0.0
-    if match_loudness and any(p == original for _, _, p in pieces) and any(p == accomp for _, _, p in pieces):
-        orig_lufs = get_integrated_lufs(original)
-        accomp_lufs = get_integrated_lufs(accomp)
-        if orig_lufs is not None and accomp_lufs is not None:
-            gain_db = orig_lufs - accomp_lufs
-            if abs(gain_db) > 0.3:
-                print(f"  响度补偿: 伴奏 ({accomp_lufs:.1f} LUFS) → 原曲 ({orig_lufs:.1f} LUFS), "
-                      f"gain={gain_db:+.1f} dB")
-            else:
-                gain_db = 0.0
+    # ── Per-segment local loudness matching at splice boundaries ──
+    if match_loudness:
+        for i in range(1, len(pieces)):
+            seg = pieces[i]
+            prev = pieces[i - 1]
+            splice_t = seg[0]
 
-    # ── Build ffmpeg concat filtergraph (no overlap → zero timing drift) ──
+            before_lufs = get_segment_lufs(
+                prev[2], max(0, splice_t - WINDOW),
+                min(WINDOW, splice_t - prev[0]),
+            )
+            after_lufs = get_segment_lufs(
+                seg[2], splice_t,
+                min(WINDOW, seg[1] - splice_t),
+            )
+
+            if before_lufs is not None and after_lufs is not None:
+                gain = before_lufs - after_lufs
+                if abs(gain) > 0.2:
+                    pieces[i] = (seg[0], seg[1], seg[2], round(gain, 1))
+                    tag = "原曲" if seg[2] == original else "伴奏"
+                    print(f"  拼接点 {splice_t:.1f}s 响度匹配: "
+                          f"前 {before_lufs:.1f} LUFS / 后 {after_lufs:.1f} LUFS, "
+                          f"{tag} gain={gain:+.1f} dB")
+
+    # ── Build ffmpeg concat filtergraph ──
     inputs, in_idx = [], {}
-    for _, _, p in pieces:
+    for _, _, p, _ in pieces:
         if p not in in_idx:
             in_idx[p] = len(inputs)
             inputs.append(p)
@@ -177,24 +196,21 @@ def apply_keep_segments(original: Path, accomp: Path, output: Path,
     filter_parts = []
     labels = []
     n = len(pieces)
-    tiny_fade = min(fade, 0.01) if fade > 0 else 0
+    tiny_fade = min(fade, 0.01) if fade and fade > 0 else 0
 
-    for i, (start, end, p) in enumerate(pieces):
+    for i, (start, end, p, gain) in enumerate(pieces):
         idx = in_idx[p]
         label = f"s{i}"
         seg_dur = end - start
         chain = f"[{idx}:a]atrim={start:.6f}:{end:.6f}"
 
-        # volume compensation for accomp segments
-        if abs(gain_db) > 0.01 and p == accomp:
-            chain += f",volume={gain_db:.1f}dB"
+        if abs(gain) > 0.05:
+            chain += f",volume={gain:.1f}dB"
 
-        # tiny fade-in on first non-zero piece and fade-out on last non-last piece
-        # to prevent digital clicks at splice boundaries
         if tiny_fade > 0:
-            if i > 0:                     # not the first piece → fade in
+            if i > 0:
                 chain += f",afade=t=in:d={tiny_fade:.4f}"
-            if i < n - 1 and seg_dur > tiny_fade:  # not the last piece → fade out
+            if i < n - 1 and seg_dur > tiny_fade:
                 out_st = seg_dur - tiny_fade
                 chain += f",afade=t=out:st={out_st:.4f}:d={tiny_fade:.4f}"
 
@@ -298,8 +314,8 @@ def main():
                     help="在此时间点之前，伴奏直接使用原曲（不分离），格式如 0:30 或 45.5")
     ap.add_argument("--keep-after", default=None,
                     help="在此时间点之后，伴奏直接使用原曲（不分离），格式如 3:00 或 180")
-    ap.add_argument("--keep-crossfade", type=float, default=0.005,
-                    help="拼接点防爆音淡入淡出时长(秒)，设为 0 完全关闭 (默认: 0.005)")
+    ap.add_argument("--keep-crossfade", type=float, default=0.0,
+                    help="拼接点防爆音淡入淡出时长(秒)，默认 0（硬切）；如 0.005 表示 5ms")
     ap.add_argument("--keep-no-match-loudness", action="store_true",
                     help="禁用原曲/伴奏响度匹配（可能导致拼接点音量突变）")
     ap.add_argument("--karaoke-model", default=KARAOKE_MODEL,
@@ -531,6 +547,8 @@ def main():
             print(f"  [伴奏保留原曲段落] {'，'.join(parts)}")
             if args.keep_crossfade > 0:
                 print(f"  fade: {args.keep_crossfade*1000:.0f}ms")
+            else:
+                print(f"  fade: 0 (硬切)")
             print(f"{'─' * 50}")
             if apply_keep_segments(input_path, accomp_path, keep_out,
                                    keep_before_s, keep_after_s,
