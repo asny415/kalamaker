@@ -23,10 +23,14 @@ Usage:
 
     # Without lyrics (just separate → video, using existing LRC/JSON)
     python3 run.py 米店 --no-tolrc
+
+    # Keep original audio for intro/outro (avoid mis-separation)
+    python3 run.py 米店 --keep-before 0:25 --keep-after 3:50
 """
 
 import argparse
 import os
+import re
 import shutil
 import sys
 import subprocess
@@ -77,6 +81,143 @@ def merge_audio_files(input_files: list, output_file: Path):
     cmd.extend(["-filter_complex", f"{labels}amix=inputs={len(input_files)}:duration=longest", str(output_file)])
     result = subprocess.run(cmd, capture_output=True)
     return result.returncode == 0
+
+
+def parse_time(time_str: str) -> float:
+    """Parse time string '1:30', '0:45.5', '90' → seconds."""
+    m = re.match(r'(?:(\d+):)?(\d+(?:\.\d+)?)', time_str.strip())
+    if not m:
+        raise ValueError(f"无效的时间格式: {time_str}")
+    minutes = int(m.group(1)) if m.group(1) else 0
+    seconds = float(m.group(2))
+    return minutes * 60 + seconds
+
+
+def get_audio_duration(path: Path) -> float:
+    """Get audio duration in seconds via ffprobe."""
+    result = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+         "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+        capture_output=True, text=True,
+    )
+    return float(result.stdout.strip())
+
+
+def get_integrated_lufs(path: Path) -> float | None:
+    """Measure integrated loudness (LUFS) of an audio file via ffmpeg ebur128."""
+    try:
+        result = subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", str(path),
+             "-af", "ebur128=peak=true", "-f", "null", "-"],
+            capture_output=True, text=True, timeout=120,
+        )
+        for line in (result.stderr or "").splitlines():
+            m = re.search(r'I:\s+([-\d.]+)\s+LUFS', line)
+            if m:
+                return float(m.group(1))
+    except (subprocess.TimeoutExpired, ValueError):
+        pass
+    return None
+
+
+def apply_keep_segments(original: Path, accomp: Path, output: Path,
+                        keep_before: float | None, keep_after: float | None,
+                        fade: float = 0.005, match_loudness: bool = True):
+    """
+    Replace time ranges in accompaniment with original audio.
+
+    Uses ffmpeg concat (no overlap, zero timing drift) with tiny edge fades
+    to prevent clicks at splice points. Karaoke timing is strictly preserved.
+
+    keep_before: keep original from 0 → keep_before (seconds)
+    keep_after:  keep original from keep_after → end (seconds)
+    fade:        fade-in/out duration at each splice boundary (seconds)
+    match_loudness: compensate LUFS difference between sources
+    """
+    duration = get_audio_duration(original)
+
+    b = max(0.0, keep_before) if keep_before else 0.0
+    a = min(max(0.0, keep_after), duration) if keep_after else duration
+
+    if b > a:
+        b = a  # full song is original
+
+    pieces: list[tuple[float, float, Path]] = []
+    if b > 0:
+        pieces.append((0, b, original))
+    if b < a:
+        pieces.append((b, a, accomp))
+    if a < duration - 0.01:
+        pieces.append((a, duration, original))
+
+    if len(pieces) == 1:
+        shutil.copy2(pieces[0][2], output)
+        return True
+
+    # ── Loudness matching ──
+    gain_db = 0.0
+    if match_loudness and any(p == original for _, _, p in pieces) and any(p == accomp for _, _, p in pieces):
+        orig_lufs = get_integrated_lufs(original)
+        accomp_lufs = get_integrated_lufs(accomp)
+        if orig_lufs is not None and accomp_lufs is not None:
+            gain_db = orig_lufs - accomp_lufs
+            if abs(gain_db) > 0.3:
+                print(f"  响度补偿: 伴奏 ({accomp_lufs:.1f} LUFS) → 原曲 ({orig_lufs:.1f} LUFS), "
+                      f"gain={gain_db:+.1f} dB")
+            else:
+                gain_db = 0.0
+
+    # ── Build ffmpeg concat filtergraph (no overlap → zero timing drift) ──
+    inputs, in_idx = [], {}
+    for _, _, p in pieces:
+        if p not in in_idx:
+            in_idx[p] = len(inputs)
+            inputs.append(p)
+
+    filter_parts = []
+    labels = []
+    n = len(pieces)
+    tiny_fade = min(fade, 0.01) if fade > 0 else 0
+
+    for i, (start, end, p) in enumerate(pieces):
+        idx = in_idx[p]
+        label = f"s{i}"
+        seg_dur = end - start
+        chain = f"[{idx}:a]atrim={start:.6f}:{end:.6f}"
+
+        # volume compensation for accomp segments
+        if abs(gain_db) > 0.01 and p == accomp:
+            chain += f",volume={gain_db:.1f}dB"
+
+        # tiny fade-in on first non-zero piece and fade-out on last non-last piece
+        # to prevent digital clicks at splice boundaries
+        if tiny_fade > 0:
+            if i > 0:                     # not the first piece → fade in
+                chain += f",afade=t=in:d={tiny_fade:.4f}"
+            if i < n - 1 and seg_dur > tiny_fade:  # not the last piece → fade out
+                out_st = seg_dur - tiny_fade
+                chain += f",afade=t=out:st={out_st:.4f}:d={tiny_fade:.4f}"
+
+        chain += f",asetpts=PTS-STARTPTS[{label}]"
+        filter_parts.append(chain)
+        labels.append(label)
+
+    # concat — zero overlap, preserves exact duration
+    joined = "".join(f"[{l}]" for l in labels)
+    filter_parts.append(f"{joined}concat=n={n}:v=0:a=1[out]")
+
+    filter_cmplx = ";".join(filter_parts)
+
+    cmd = ["ffmpeg", "-y"]
+    for p in inputs:
+        cmd.extend(["-i", str(p)])
+    cmd.extend(["-filter_complex", filter_cmplx, "-map", "[out]", str(output)])
+
+    result = subprocess.run(cmd, capture_output=True)
+    if result.returncode != 0:
+        print(f"  ffmpeg 错误:\n{result.stderr.decode()}")
+        return False
+    return True
 
 
 def normalize_loudness(input_path: Path, target_lufs: float):
@@ -153,6 +294,14 @@ def main():
                     help=f"audio-separator 模型文件名 (默认: {SEPARATOR_MODEL})")
     ap.add_argument("--skip-karaoke-sep", action="store_true",
                     help="跳过第二阶段卡拉OK分离（退回单阶段分离）")
+    ap.add_argument("--keep-before", default=None,
+                    help="在此时间点之前，伴奏直接使用原曲（不分离），格式如 0:30 或 45.5")
+    ap.add_argument("--keep-after", default=None,
+                    help="在此时间点之后，伴奏直接使用原曲（不分离），格式如 3:00 或 180")
+    ap.add_argument("--keep-crossfade", type=float, default=0.005,
+                    help="拼接点防爆音淡入淡出时长(秒)，设为 0 完全关闭 (默认: 0.005)")
+    ap.add_argument("--keep-no-match-loudness", action="store_true",
+                    help="禁用原曲/伴奏响度匹配（可能导致拼接点音量突变）")
     ap.add_argument("--karaoke-model", default=KARAOKE_MODEL,
                     help=f"第二阶段卡拉OK分离模型 (默认: {KARAOKE_MODEL})")
     ap.add_argument("--aligner-model", default=FORCED_ALIGNER_MODEL,
@@ -365,6 +514,33 @@ def main():
 
             print(f"  ✓ vocals → {vocal_sep_path}")
             print(f"  ✓ accomp → {accomp_path}")
+
+        # ── Apply keep-original segments: overlay original audio on specified
+        #    time ranges in the accompaniment for cleaner results ──
+        keep_before_s = parse_time(args.keep_before) if args.keep_before else None
+        keep_after_s = parse_time(args.keep_after) if args.keep_after else None
+
+        if keep_before_s or keep_after_s:
+            keep_out = accomp_path.with_suffix(".keep_tmp.mp3")
+            print(f"\n{'─' * 50}")
+            parts = []
+            if keep_before_s:
+                parts.append(f"保留 0:00 → {keep_before_s:.1f}s 原曲")
+            if keep_after_s:
+                parts.append(f"保留 {keep_after_s:.1f}s → 结尾 原曲")
+            print(f"  [伴奏保留原曲段落] {'，'.join(parts)}")
+            if args.keep_crossfade > 0:
+                print(f"  fade: {args.keep_crossfade*1000:.0f}ms")
+            print(f"{'─' * 50}")
+            if apply_keep_segments(input_path, accomp_path, keep_out,
+                                   keep_before_s, keep_after_s,
+                                   args.keep_crossfade,
+                                   match_loudness=not args.keep_no_match_loudness):
+                keep_out.replace(accomp_path)
+                print(f"  ✓ 已应用保留段落 → {accomp_path}")
+            else:
+                print(f"\n✗ 保留段落处理失败")
+                sys.exit(1)
 
         # ═══════════════════════════════════════════
         # Step 2: tolrc — forced alignment → LRC + JSON
