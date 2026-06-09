@@ -40,6 +40,7 @@ from pathlib import Path
 SEPARATOR_MODEL = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
 KARAOKE_MODEL = "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt"
 FORCED_ALIGNER_MODEL = "/home/wwq/develope/jetson-containers/data/models/Qwen3-ForcedAligner-0.6B"
+SEPARATOR_MODEL_DIR = os.path.expanduser("~/.cache/audio-separator-models")
 
 AUDIO_EXTENSIONS = ('.mp3', '.wav', '.flac', '.m4a', '.ogg', '.opus', '.aac', '.wma')
 
@@ -452,6 +453,7 @@ def main():
                     run_step(
                         ["audio-separator", str(input_path),
                          "--model_filename", args.separator_model,
+                         "--model_file_dir", SEPARATOR_MODEL_DIR,
                          "--output_dir", str(cache_dir),
                          "--output_format", "MP3",
                          "--custom_output_names",
@@ -489,6 +491,7 @@ def main():
                         run_step(
                             ["audio-separator", str(raw_vocals_path),
                              "--model_filename", args.karaoke_model,
+                             "--model_file_dir", SEPARATOR_MODEL_DIR,
                              "--output_dir", str(cache_dir),
                              "--output_format", "MP3",
                              "--custom_output_names",
