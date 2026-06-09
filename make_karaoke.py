@@ -362,6 +362,9 @@ def _generate_ass_horizontal(
             nxt_start = all_lines[gidx + 1][0][0]
             k_end.append(nxt_start)          # exact: no overlap with next
         k_end[gidx] = max(k_end[gidx], last_t + 0.3)
+        if not is_last_overall and not is_last_in_section:
+            nxt_start = all_lines[gidx + 1][0][0]
+            k_end[gidx] = min(k_end[gidx], nxt_start)
 
     # ── Layout geometry ──
     m_sides    = int(px * 0.08)
@@ -530,6 +533,8 @@ def _generate_ass_vertical(
         else:
             k_end.append(all_lines[gidx + 1][0][0])          # exact: no overlap
         k_end[gidx] = max(k_end[gidx], last_t + 0.3)
+        if not is_last_overall and not is_last_in_section:
+            k_end[gidx] = min(k_end[gidx], all_lines[gidx + 1][0][0])
 
     # ── Layout geometry ──
     is_right    = (side == "right")
