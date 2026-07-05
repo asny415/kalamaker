@@ -31,7 +31,8 @@ from silero_vad import load_silero_vad, get_speech_timestamps
 
 
 # ── Punctuation stripped from text sent to aligner (for cleaner results) ──
-_PUNCT_RE = re.compile(r'[，。！？、：；…—""''《》【】（）·～~\s]+')
+_PUNCT_RE = re.compile(r'[\s，。！？、：；…—""''《》【】（）·～~]+')
+#_PUNCT_RE = re.compile(r'[，。！？、：；…—""''《》【】（）·～~\s]+')
 
 
 def strip_punct(text: str) -> str:
