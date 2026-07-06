@@ -750,7 +750,7 @@ def prepare_custom_background(bg_path: str, out: str, duration: float,
     if offset < 0:
         pad_start = abs(offset)
         vf_parts.append(
-            f'tpad=start_mode=add:start_duration={pad_start}:start_color=black'
+            f'tpad=start_mode=add:start_duration={pad_start:.6f}:start_color=black'
         )
         vf_parts.append(f'fade=in:st={pad_start}:d={fade_sec}')
 
@@ -763,9 +763,10 @@ def prepare_custom_background(bg_path: str, out: str, duration: float,
 
     if bg_dur < duration:
         extra = duration - bg_dur
-        vf_parts.append(
-            f'tpad=stop_mode=clone:stop_duration={extra}'
-        )
+        if extra > 0.001:
+            vf_parts.append(
+                f'tpad=stop_mode=clone:stop_duration={extra:.6f}'
+            )
 
     fade_start = max(0, duration - fade_sec)
     vf_parts.append(f'fade=out:st={fade_start}:d={fade_sec}')
